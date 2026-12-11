@@ -17,7 +17,9 @@ default almost everywhere. `weir gauge` measures how much of your trace the
 scan can actually see, and names the exact setting to switch on, read from
 the instrumentation in your own trace. The scan also reports any provider
 key pattern it finds sitting in a span or an OpenTelemetry log record,
-with no flow needed: OpenAI, Anthropic, AWS, GitHub and Google API keys,
+with no flow needed: OpenAI, Anthropic, AWS, GitHub and Google API keys
+(`AIza...`, and Gemini API keys that start with `AQ.`, which Google AI
+Studio issues),
 Google OAuth access tokens (`ya29.`), refresh tokens (`1//`, a digit,
 then 39 to 511 characters of
 `A-Z`, `a-z`, `0-9`, `_` or `-`) and client secrets (`GOCSPX-`), the token
@@ -77,10 +79,22 @@ defines for spans and log records. A field OTLP does not define is not
 read: when it holds data the export is incomplete (see [Limits](#limits)).
 An export may hold traces,
 logs or both, in one file, with camelCase or snake_case (proto field name)
-structural keys. The snake_case value wrappers (`string_value`, ...) are
-read in log records only; a span attribute value is read from the camelCase
-OTLP/JSON wrappers (`stringValue`, ...). In a log record a bytes value is
-decoded and scanned when it is UTF-8 text.
+structural keys. Attribute values are read from both the camelCase OTLP/JSON
+wrappers (`stringValue`, ...) and the snake_case spellings (`string_value`,
+...) in spans and log records alike, a structured value (an array or
+kvlist) at every depth, and a bytes value decoded and scanned when it is
+UTF-8 text.
+
+The flow scan reads each step's content attribute (`gen_ai.input.messages`,
+`gen_ai.output.messages`, `gen_ai.tool.call.arguments` and
+`gen_ai.tool.call.result`) as a JSON string, or as the OpenTelemetry GenAI
+semantic conventions record it, as a structured value, read as the JSON it
+records, or bytes holding UTF-8 text. A message part that records only its
+`type`, any other member null or unset (its content redacted or kept
+elsewhere), counts as content not recorded (`missing_content`), and
+content in a shape the scan cannot read counts as `unparseable_content`
+(see [contract](contract.md)): either way the step is left out of
+verdict-eligible coverage, never read as clean.
 
 Each check is a rule, and a rule is a short JSON file naming a source, a
 destination and a match mode ([bundled
@@ -163,14 +177,16 @@ Any that can export OpenTelemetry spans to a file.
   (`data in 1 batch not scanned`) instead of reporting them clean. So are
   input lines that are not valid JSON, lines or top-level array members
   that decode to something other than an object, span or log-record data
-  in a shape the scan cannot read, such as a span that fails to decode, a
-  span value in a snake_case wrapper or in `bytesValue`, or log-record
-  bytes that are not UTF-8 (`1 value not scanned`), and so is a field OTLP
-  does not define that holds anything but `null` or an empty string, list
-  or object, at any level from the `resourceSpans` or `resourceLogs`
-  element down to an attribute value, and a string escaped deeper than the
-  [decoded view](#json-escapes) reads. That field is counted, never read:
-  its name and value are not printed. Such an export never passes clean:
+  in a shape the scan cannot read, such as a span that fails to decode,
+  bytes that are not UTF-8, or a value nested more than 64 levels deep or
+  past the first 100,000 values of one attribute value
+  (`1 value not scanned`), and so is
+  a field OTLP does not define that holds anything but `null` or an empty
+  string, list or object, at any level from the `resourceSpans` or
+  `resourceLogs` element down to an attribute value, and a string escaped
+  deeper than the [decoded view](#json-escapes) reads. That field is
+  counted, never read: its name and value are not printed. Such an export
+  never passes clean:
   unless a finding makes it exit 1, `weir scan` exits 3, its last line is
   `incomplete: the export holds data the scan did not read (see above)`,
   and the HTML report shows an incomplete notice in place of the green

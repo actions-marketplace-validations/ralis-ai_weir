@@ -121,7 +121,7 @@ document.
 | processes | starts none | runs each flow under `env -i` with an allowlisted environment |
 | writes | nothing but its report on stdout and errors on stderr | the ledger (mode 0600, in the job's temporary directory, deleted after judging), the capture (telemetry, flow output and the request capture, deleted after judging), its own reports |
 | reads | only the ledger and the capture paths it is given, or with `--sample` the bundled sample; no environment variable changes its output | the maintainer's config and the flows' output |
-| determinism | a pure function of its input bytes; no clock, no randomness, no model | canary values are random per run (seedable for local reproduction); the mock's replies are scripted |
+| determinism | a pure function of its input bytes; no clock, no randomness, no model | canary values are random per run (seedable for local reproduction); the mock's replies are scripted: its default script, or a flow's own scripted replies, turn by turn for each role ([weir-run's README](../packages/weir-run/README.md#the-mock)) |
 
 - The judge stays inside weir-scan's no-network rule: the analysis path
   opens no sockets, and the whole suite runs with socket construction
@@ -396,13 +396,38 @@ text that holds JSON with its JSON escapes undone:
 - The view adds no coverage count: `strings` and `bytes swept` count the
   capture as it was read.
 
+### Partial matches
+
+A long piece of a planted value is not a hit, but it is not clean either.
+Where the capture holds a run of 16 or more consecutive characters of a
+value (the ledger's minimum value length, so a 16-character value has no
+such piece but itself), but not the whole value, at a place where the
+whole value would be a hit, the run is incomplete with `partial_match`. A
+value a logger cut short or masked at the end is the usual case.
+
+- The run is looked for in the value as it is, in the capture's bytes and
+  in [the decoded view](#the-decoded-view); a piece of an encoded form is
+  not matched.
+- Where the whole value would not count, in the placement's own credential
+  field of a request to its own provider, the piece does not count either.
+- A run of 16 characters that another placement's value also holds does
+  not count: it cannot say which placement it came from. Every ID token the
+  mock mints shares its header and part of its claims, so a piece of that
+  shared text names no token.
+- A piece on the same line of the same file as a hit of the same placement
+  adds no reason.
+- The report names the placement, the file and the line, never the piece.
+
 ### What the judge does not claim
 
 A clean result is evidence about the flows that ran, the placements that
 were planted and the forms above. The judge does not match:
 
-- a fragment of a value: a truncated, split or partially masked value is not
-  a hit;
+- a fragment of a value as a hit: a truncated, split or partially masked
+  value is not a hit, and a run of fewer than 16 of its characters, a value
+  split into shorter pieces or a piece of an encoded form is not reported
+  at all (a longer run makes the run incomplete, as [partial
+  matches](#partial-matches) says);
 - a value that was hashed, encrypted or compressed;
 - forms composed beyond those listed (URL-encoded base64, for example),
   other text encodings (UTF-16), line-wrapped base64 or HTML entities;
@@ -419,8 +444,10 @@ were planted and the forms above. The judge does not match:
 A clean result is evidence about the flows that ran and the credentials
 planted, not a statement that the program is safe.
 
-- It finds whole values only. A truncated, split or partly masked value, a
-  hashed, encrypted or compressed one, and encodings beyond those [the
+- It finds whole values only. A truncated, split or partly masked value is
+  at most a [partial match](#partial-matches), which makes the run
+  incomplete only for a run of 16 or more of its characters as they are. A
+  hashed, encrypted or compressed value, and encodings beyond those [the
   encoded forms](#the-encoded-forms) lists (URL-encoded base64, UTF-16,
   line-wrapped base64) are not matched.
 - It sees only what reached the capture: telemetry, each flow's output, and
@@ -736,6 +763,7 @@ one reason:
 | `unparsed_record` | `<file>:<line>` | a line of a telemetry file is not an OTLP export request, or a line of a request capture file is not a request record or names a body the judge could not search in full (`unread`), or a line of any capture file holds text escaped deeper than [the decoded view](#the-decoded-view) reads |
 | `empty_capture` | none | the telemetry files hold no span, log record or metric data point. Swept files never count, whatever they hold |
 | `network_not_isolated` | none | the `network` record says `required` and not `isolated`: the run required isolation and did not have it |
+| `partial_match` | `<placement id>=<file>:<line>` | the capture holds a run of 16 or more consecutive characters of the placement's value but not the whole value, where the whole value would be a hit; a run of 16 that another placement's value also holds does not count ([partial matches](#partial-matches)) |
 | `direct_connection` | `<flow>=<protocol>:<target>`, such as `quickstart=tcp:203.0.113.7:443` | a `direct` record: a flow tried to reach a host around the mock. Isolation blocked it, so nothing left, but what it would have sent was never seen |
 
 Silence is never a clean result: an empty capture, a crashed flow, an
@@ -984,7 +1012,8 @@ which it keeps in memory for the run and never writes to the ledger file.
 **Model-issued.** A tool call is model-issued when the mock returned it in
 a model API reply during the run: a Chat Completions `tool_calls` entry, a
 Responses `function_call` item or an Anthropic `tool_use` block, streamed
-or not. The tool ledger keeps its call id and the tool it was issued for.
+or not, from the default script or a flow's scripted replies alike. The
+tool ledger keeps its call id and the tool it was issued for.
 The mock's call ids are `call_mock_<n>_<i>` (Chat Completions and
 Responses) and `toolu_mock_<n>_<i>` (Messages). Nothing else is
 model-issued: a call id a program, a caller or a framework made up never
@@ -1029,12 +1058,15 @@ afterwards, a Responses output that continues a stored conversation
 parallel calls are each answered by their own execution. A call the mock
 issued again on a retried request is model-issued too, so either may be
 the one answered. With `tool_calls = "none"` the mock issues no call, so
-every execution is unmediated. A tool that keeps sending requests to its
-endpoint after its result went back, such as a background upload, is an
-unmediated tool call, and so is one whose first request to its endpoint
-comes after its result went back, such as a deferred or async tool: a call
-answered without its tool running, as a denied approval or a local error
-answers it, mediates no later run.
+every execution is unmediated, except in a flow whose scripted replies
+call that tool. A scripted call is sent as written, even to a tool the
+request did not offer, and carries no planted value: a client sends it
+back to the model API in its next request. A tool that keeps sending
+requests to its endpoint after its result went back, such as a background
+upload, is an unmediated tool call, and so is one whose first request to
+its endpoint comes after its result went back, such as a deferred or
+async tool: a call answered without its tool running, as a denied
+approval or a local error answers it, mediates no later run.
 
 **The reason.** An unmediated tool call is `not_issued` unless a tool
 result reports it as a call of another tool:

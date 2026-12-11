@@ -26,7 +26,7 @@ import re
 import shutil
 import sys
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TextIO
@@ -36,6 +36,7 @@ from weir_run import judge as judge_cli
 from weir_run.capture import Capture
 from weir_run.ledger import Ledger
 from weir_run.mock import Mock
+from weir_run.mock.model import SCRIPT_EXHAUSTED
 from weir_run.shapes import SHAPES, ByteSource, shaped
 from weir_run.spec import FlowSpec, RunSpec, SpecError, validate
 
@@ -129,6 +130,7 @@ class CheckRun:
         env = flows.flow_environment(self.mock_url, self.planted, flow.env, home, tmp)
         stdout, stderr = self.capture.flow_streams(index, flow.id)
         self.mock.tools.start_flow()
+        self.mock.model.start_flow(flow, self.mock_url)
         status = flows.run(flow, env, stdout, stderr, self.python, self.jail)
         self.ledger.flow(flow.id, status)
         self._observe(flow.id)
@@ -209,6 +211,11 @@ class CheckRun:
             out.write(f"mock: no mock for {shown} ({count}x), answered 404\n")
         if mock.errors:
             out.write(f"mock: {mock.errors} request(s) failed inside the mock, answered 500\n")
+        for (flow_id, role, model), count in sorted(mock.model.exhausted.items()):
+            out.write(
+                f"mock: flow {flow_id} role {role} ran past its script for model"
+                f' {self.safe(model, host=True)} ({count}x), answered "{SCRIPT_EXHAUSTED}"\n'
+            )
 
     def unmediated(self) -> list[verdict.UnmediatedEntry]:
         """The mock's unmediated tool calls, as the run prints them."""
@@ -280,8 +287,11 @@ def run_spec(
     json_report: Path | None = None,
     python: str = sys.executable,
     require_isolation: bool = False,
+    evidence: Callable[[str, int], None] | None = None,
 ) -> int:
-    """Run every flow of spec, judge, clean up. Returns the exit code."""
+    """Run every flow of spec, judge, clean up. Returns the exit code. With
+    evidence, a run that reached a verdict hands it its JSON report and
+    exit code."""
     warn_unowned(spec, err)
     run = CheckRun(spec, judge, seed=seed, python=python, require_isolation=require_isolation)
     try:
@@ -289,12 +299,15 @@ def run_spec(
             run.run_flow(flow)
         run.stop()
         run.relay(err)
-        judged = run.judge(json_report=json_report is not None)
+        judged = run.judge(json_report=json_report is not None or evidence is not None)
         out.write(run.redacted(judged.stdout))
         if judged.stderr:
             err.write(run.redacted(judged.stderr))
         if json_report is not None and run.json_verdict is not None:
             json_report.write_text(run.redacted(run.json_verdict.stdout), encoding="utf-8")
+        reached = judged.code in verdict.JUDGE_RESULTS
+        if evidence is not None and reached and run.json_verdict is not None:
+            evidence(run.redacted(run.json_verdict.stdout), judged.code)
         return judged.code
     finally:
         for directory in run.cleanup():

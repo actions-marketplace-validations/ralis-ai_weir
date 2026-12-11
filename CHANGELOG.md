@@ -3,6 +3,39 @@
 ## [Unreleased]
 
 ### Added
+- **weir-run flows can script the mock's model replies** (`weir-run`). A
+  flow's `roles` name the roles in its conversation, such as an agent and
+  a simulated user, each with the model names its requests carry, and its
+  `[[flow.replies.<role>]]` tables give each role's replies turn by turn:
+  the text, the tool calls with their arguments, and the finish reason
+  (`stop`, `tool_calls` or `length`). `"*"` is the role of every other
+  model. A role's turns count per flow in request order, so one flow can
+  drive two models down a set conversation. Scripted
+  replies work on Chat Completions, Responses and Messages, plain and
+  streaming, with the same event shapes as before. `{mock}` in a tool
+  call's arguments is filled in with the mock's URL; any other `{...}` is
+  sent as written. A script carries no planted value: a client sends the
+  model's tool call back to the model API in its next request, so a
+  planted value there would be a leak the script caused, not the
+  program. A scripted tool call goes in the tool ledger like any other
+  and is sent as written, even to a tool the request did not offer, and
+  a role past its script gets the reply `[weir-run: script exhausted]`;
+  the run's stderr names the flow, role and model. A flow without
+  replies gets the same replies as before, byte for byte.
+- **Gemini API keys that start with `AQ.` are now detected** (`weir-scan`).
+  Google AI Studio issues Gemini API keys in this form beside the `AIza`
+  one: `AQ.`, a fixed four-character marker, then 46 characters of
+  `A-Z`, `a-z`, `0-9`, `_` or `-`. `weir scan` reports one as
+  `google_api_key` wherever it reads text, bare in a span attribute, a log
+  body or a URL as well as in a `key=value` assignment, and prints it as
+  `AQ.` and its last four characters. A value one character longer or
+  shorter, with another marker, or glued to a longer token is not one.
+  Before, such a key was reported clean unless it sat in a `key=value`
+  assignment, and then only in the review queue.
+- **weir-run plants Gemini API keys that start with `AQ.`** (`weir-run`).
+  The new shape `google-aq` is `AQ.Ab8R` and 46 random letters and digits,
+  a key weir's catalog judges as `google_api_key`, so a flow can be tested
+  with both forms of Google key (`google` is still `AIza` + 35).
 - **`weir statusline guard`: a command guard for Claude Code** (`weir-scan`).
   A `PreToolUse` command hook for the Bash tool. Before Claude Code runs a
   Bash call, the guard lexes `tool_input.command` into its simple commands and
@@ -45,8 +78,42 @@
   query. A presigned AWS URL's session token was before only a review-queue
   line under the key name `Token` whose value ran on to the end of the
   query ([docs/scan.md](docs/scan.md)).
+- **A signed result for `weir-run run`** (`weir-run`). `--evidence FILE`
+  writes a value-free record of the run's verdict (`weir-run-evidence/1`,
+  with a JSON Schema): placement ids, states and hits, flow statuses,
+  findings by type and reason, incomplete reasons by count, the network,
+  the config's SHA-256, tool versions and the `--image-digest`, never a
+  value, a hit's location, a reason's subject, a tool's name or a
+  program's output. weir-run writes no record and exits 2 when the run's
+  JSON report does not support its own result. `weir-run predicate` makes
+  the in-toto test result from a run record as from a verify record
+  (PASSED only for clean, never WARNED), and
+  `.github/workflows/verify-attest.yml` signs an artifact holding either
+  `weir-verify-evidence.json` or `weir-run-evidence.json`. The signing job
+  now also keeps the Sigstore bundle as the workflow artifact
+  `<evidence-artifact>-bundle`, which `gh attestation verify --bundle`
+  checks. Both verify record schemas are unchanged
+  ([docs/verify.md](docs/verify.md#signing-a-weir-run-run-result)).
 
 ### Changed
+- **A long piece of a planted value makes a canary run incomplete**
+  (`weir-scan`). Where the capture holds 16 or more consecutive characters
+  of a planted value but not the whole value, such as a key a logger cut
+  short or masked at the end, `weir canary judge` no longer reports the run
+  clean: it is incomplete (exit 3) with the new reason `partial_match`,
+  whose subject names the placement, the file and the line, never the
+  piece. It is never a leak, a found leak still outranks it, and the
+  placement's own credential field in a request to its own provider still
+  does not count. A piece of an encoded form is not matched, and neither is
+  a run of 16 that another placement's value also holds, such as the header
+  every mock-minted ID token shares
+  ([docs/canary.md](docs/canary.md#partial-matches)).
+- **`weir-run` passes on the judge's `partial_match`** (`weir-run`). The
+  judge can now report the incomplete reason `partial_match`. `weir-run run`
+  prints its `incomplete: partial_match <subject>` line unchanged, and
+  `weir-run verify` records it as `judge_other`, a reason it does not know
+  by name; the record's schema is unchanged
+  ([docs/verify.md](docs/verify.md)).
 - **`weir inventory` reads a URL with a password from the catalog**
   (`weir-scan`). The shape is the catalog's `url_with_password` class, the
   one `weir scan` uses, so the two recognize the same URLs: a URL whose
@@ -63,6 +130,36 @@
   ([docs/inventory.md](docs/inventory.md)).
 
 ### Fixed
+- **`weir scan` reads nested OpenTelemetry attribute values** (`weir-scan`).
+  Content recorded as the OpenTelemetry GenAI semantic conventions allow, as
+  a structured value (an array or kvlist at any depth, in camelCase or
+  snake_case wrappers) or as bytes, is now read for the flow scan as the JSON
+  it records, the same as content held as a JSON string. Previously only a
+  string was read, so such a trace read as missing content and its flows
+  were not checked. The key scan now decodes a span's bytes value as UTF-8
+  text, as it already did in log records. A message part that records only
+  its `type` (any other member null or unset) counts as content not
+  recorded, and content the scan cannot read (nested past 64 levels, past
+  100,000 values, an unknown wrapper or malformed) is never passed as clean.
+- **`weir scan` reads span attributes in both camelCase and snake_case
+  value wrappers** (`weir-scan`). An OTLP/JSON export written with the
+  original protobuf field names (`string_value`, `array_value`,
+  `kvlist_value` and the number and boolean carriers) is now read in span
+  attributes the same as in log records. Previously only the camelCase
+  spellings were read in spans, so a span attribute such as
+  `{"string_value": "..."}` was counted as not scanned.
+- **Duplicate-match pruning scales with input size** (`weir-scan`). The
+  step that marks a match as covered by a longer match in the same string
+  now sorts by start position and searches the sorted list, keeping the
+  same result while running close to linearly instead of comparing every
+  match with every other.
+- **`weir audit` and the status line match task-notification text with
+  `&amp;`, `&lt;` and `&gt;` undone** (`weir-scan`). Claude Code writes
+  `&`, `<` and `>` as those three entities in a background MCP tool
+  result's task notification. A credential holding any of those characters
+  is now found in the queued-command attachment with command mode
+  `task-notification`, its rendered content, and the queue-operation
+  enqueue record.
 - **`weir canary judge` withholds a planted key's slice whatever its case**
   (`weir-scan`). The printing rule for capture-derived text compared
   6-character runs case-sensitively, so a flow that lowercased part of its
