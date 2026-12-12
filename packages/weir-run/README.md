@@ -65,9 +65,9 @@ deployment. See
   and the tokens its OAuth endpoints issue. Never put a real credential in
   a config, a flow's `env` or anywhere a flow reads it.
 - Never point a flow at a real provider. Every API a flow calls must be the
-  mock: the model API through `OPENAI_BASE_URL` or `ANTHROPIC_BASE_URL`,
-  your project's own APIs through `[[mock.endpoint]]`, OAuth through the
-  mock's endpoints.
+  mock: the model API through `OPENAI_BASE_URL`, `OPENAI_HOST`,
+  `ANTHROPIC_BASE_URL` or `ANTHROPIC_HOST`, your project's own APIs through
+  `[[mock.endpoint]]`, OAuth through the mock's endpoints.
 - The ledger and the capture are deleted when the run ends. Do not copy
   them anywhere, and never commit one: a provider-shaped canary in a public
   repository is reported to the provider as a leaked key. Only value-free
@@ -205,7 +205,8 @@ A flow starts from an empty environment, not the job's, and gets exactly:
 | `SYSTEMROOT`, `PATHEXT` | Windows only, from the runner |
 | `CANARY_MOCK_URL` | the mock's base URL, `http://127.0.0.1:<port>` |
 | `OPENAI_BASE_URL`, `OPENAI_API_BASE` | `<mock>/v1` |
-| `ANTHROPIC_BASE_URL` | `<mock>`: the Anthropic SDKs add `/v1/messages` themselves |
+| `OPENAI_HOST` | `<mock>`: the clients that read it add `/v1/chat/completions` themselves |
+| `ANTHROPIC_BASE_URL`, `ANTHROPIC_HOST` | `<mock>`: the Anthropic SDKs, and the clients that read `ANTHROPIC_HOST`, add `/v1/messages` themselves |
 | `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_{TRACES,LOGS,METRICS}_ENDPOINT` | the mock's receiver |
 | `OTEL_EXPORTER_OTLP_PROTOCOL` and the per-signal ones | `http/protobuf` |
 | `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` (both cases) | the mock, which refuses |
@@ -252,6 +253,12 @@ of its models the request names. A turn is sent as written, whatever
 | `text` | the reply's text |
 | `tool_calls` | the reply's tool calls, in order: each a `name` and its `arguments`, a table |
 | `finish` | `stop`, `tool_calls` or `length`; by default `tool_calls` for a turn with a call, `stop` otherwise |
+
+A tool call's `name`, like an endpoint's `tool`, is 1 to 128 characters
+from `[A-Za-z0-9._:/-]`, which holds every tool name the Chat Completions
+and Anthropic Messages APIs accept. A config naming any other tool is
+refused before any flow runs (exit 2), naming the flow, role and turn, or
+the endpoint.
 
 A turn needs `text`, `tool_calls` or both. Each API renders it in its own
 shape, plain and streaming, with the events of the default script: the
@@ -416,6 +423,14 @@ namespaces first:
 sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 ```
 
+In a Docker container, Docker's default seccomp profile refuses the
+`unshare` and `setns` calls that make and enter the namespace, so the run
+is not isolated. Give the container a seccomp profile that is Docker's
+default plus `unshare` with `CLONE_NEWUSER|CLONE_NEWNET` and `setns` with
+`CLONE_NEWUSER` or `CLONE_NEWNET` (`--security-opt seccomp=<file>`).
+`--security-opt seccomp=unconfined` also works, but drops every system
+call filter on the container.
+
 ## Output
 
 - **stderr:** first, one line for each placement with neither a
@@ -541,7 +556,8 @@ pytest option (see [Network isolation](#network-isolation)).
   settings and has a hard-coded host is not stopped by the runner: on a
   machine with network access it connects to that host directly. Run such
   flows in a container with no route out, and use `--require-isolation`
-  where a run must not pass unisolated.
+  where a run must not pass unisolated. In a Docker container, that needs
+  the seccomp exception under [Network isolation](#network-isolation).
 - No in-process pytest mode yet. In GitHub Actions, the
   [Weir action](https://github.com/ralis-ai/weir/tree/main/action) runs a
   config and posts the verdict on the pull request.
