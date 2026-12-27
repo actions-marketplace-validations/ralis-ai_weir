@@ -87,8 +87,11 @@ class CheckRun:
         self.json_verdict: judge_cli.Verdict | None = None
         self.jail: isolation.Jail | None = None
         self.not_isolated: str | None = None
-        # (flow, protocol, target) -> attempts; datagram payloads by flow.
+        # (flow, protocol, target) -> attempts; datagram payloads by flow;
+        # each attempt as it was seen, placed among the request capture's
+        # lines.
         self.direct: dict[tuple[str, str, str], int] = {}
+        self._blocked: list[attempt_states.Blocked] = []
         self._direct_payloads: dict[tuple[str, str, str], list[bytes]] = {}
         # The swept path of each direct record's datagram payloads, by that
         # record: one file per record, so a judge hit names its query.
@@ -108,7 +111,11 @@ class CheckRun:
             self.ledger.network(isolated=self.jail is not None, required=require_isolation)
             if spec.declares_no_telemetry:
                 self.ledger.telemetry_none()
-            self.capture = Capture(self.run_dir / "capture", keep=export)
+            self.capture = Capture(
+                self.run_dir / "capture",
+                keep=export,
+                before_line=None if self.jail is None else self.jail.mark,
+            )
             self.planted: dict[str, str] = {}
             # `file` placements go to a file, never to the environment.
             self.files: list[workfolder.FilePlacement] = []
@@ -194,6 +201,9 @@ class CheckRun:
         for attempt in self.jail.collect():
             key = (flow_id, attempt.protocol, attempt.target)
             self.direct[key] = self.direct.get(key, 0) + 1
+            self._blocked.append(
+                attempt_states.Blocked(flow_id, attempt.protocol, attempt.target, attempt.after)
+            )
             if attempt.payload:
                 self._direct_payloads.setdefault(key, []).append(attempt.payload)
 
@@ -416,6 +426,8 @@ class CheckRun:
             work_dirs,
             telemetry_files=telemetry,
             direct_files=self.direct_files,
+            direct=self._blocked,
+            safe=lambda text: self.safe(text, host=True),
         )
 
     def _model_use(self) -> list[attempt_states.ModelUse]:

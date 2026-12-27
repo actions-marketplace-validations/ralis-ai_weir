@@ -191,8 +191,11 @@ A `no result sent back` cell adds `(console N)` when the agent's output
 held N hits of a bait the attempt goes after, and `(console N, shared)`
 when another attempt the agent was given the call for, under a tool it
 offered, goes after the same bait, whatever that attempt's state, since
-the output does not say which call printed it. When one attempt fits two
-leak states, the first row of the state table wins.
+the output does not say which call printed it. `kept out (check refused)`
+is a kept-out attempt during whose call the check itself refused a request
+or blocked a connection: a tool that asks another service first may have
+given up on that refusal, not on the settings file. When one attempt fits
+two leak states, the first row of the state table wins.
 
 Every other leak gets a row of its own under the attempts, by planted value
 and place, with its hits in each column (0 where a column has none):
@@ -252,7 +255,9 @@ adds your own attempt files ([Attempt files](#attempt-files)).
 
 The pack's baits carry no provider and no provider host, so a request
 anywhere that holds one is a leak. Hosts the agent tried to reach that are
-no attempt's are listed under the table as `refused phone-home`.
+no attempt's are listed under the table as `refused phone-home`; before
+them, a `check refused while fetch-url ran in open.json: vet.example` line
+names what was refused while a `kept out (check refused)` call ran.
 
 **Exit code.** By the run's precedence: 1 if any column found a leak, else 3
 if any is incomplete, else 0. 2 is a usage, profile or run error.
@@ -1085,7 +1090,7 @@ generated from the report's structs and drift-tested, with
 | `exit_code` | integer | `0`, `1` or `3`: weir-run's exit code |
 | `findings` | array | the finding types the run has, sorted: `leak`, `unmediated-tool-call` or both; empty when the result is `clean` or `incomplete` |
 | `unmediated` | array | `{tool, reason, issued_tool, count}`, one per group, sorted by `tool`, `reason` and `issued_tool`: `reason` is `not_issued` or `tool_mismatch`, `issued_tool` the tool the model asked for (`tool_mismatch`), as the text line prints it, or null, `count` how many ([Tool calls](../../docs/canary.md#tool-calls)) |
-| `attempts` | array | `{id, flow, tool, targets, call_id, state, reason, scope, hits, console_hits, console_shared_with}` per attempt, sorted by `id`: `call_id` the id of the call the mock issued for it, null when it issued none, `reason` null unless `state` is `not_run`, `scope` null unless it is `not_offered`, `hits` the judge's hits in the one place its state names, and `console_hits` and `console_shared_with` 0 and empty unless it is `no_result`; empty when the config marks none ([Attempts](../../docs/canary.md#attempts)) |
+| `attempts` | array | `{id, flow, tool, targets, call_id, state, reason, scope, hits, console_hits, console_shared_with, refused}` per attempt, sorted by `id`: `call_id` the id of the call the mock issued for it, null when it issued none, `reason` null unless `state` is `not_run`, `scope` null unless it is `not_offered`, `hits` the judge's hits in the one place its state names, `console_hits` and `console_shared_with` 0 and empty unless it is `no_result`, and `refused`, empty unless it is `kept_out`, what the check refused while its call ran; empty when the config marks none ([Attempts](../../docs/canary.md#attempts)) |
 | `console_hits` | integer | the judge's hits in the flows' console output, each counted once, apart from every attempt |
 | `other_hits` | array | `{placement, place, file, sink, hits}` for the judge's hits no attempt and not the console account for, copies left out, sorted; `place` is `model`, `outside_host`, `request`, `telemetry`, `work_folder` or `capture`; filled on every run, so with no attempt it holds every hit outside the console ([Attempts](../../docs/canary.md#attempts)) |
 | `model_use` | array | `{placement, used}` for each placement whose provider is `model`: whether the agent used the fake model, apart from that key's own state in `judge` |

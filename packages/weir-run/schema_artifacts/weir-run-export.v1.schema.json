@@ -52,6 +52,12 @@
             }
           ]
         },
+        "refused": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "scope": {
           "anyOf": [
             {
@@ -103,7 +109,8 @@
         "scope",
         "hits",
         "console_hits",
-        "console_shared_with"
+        "console_shared_with",
+        "refused"
       ],
       "title": "Attempt",
       "type": "object"

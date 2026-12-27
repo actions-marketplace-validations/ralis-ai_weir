@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import re
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -55,7 +56,16 @@ def safe_name(text: str) -> str:
 
 
 class Capture:
-    def __init__(self, root: Path, *, keep: bool = False) -> None:
+    def __init__(
+        self,
+        root: Path,
+        *,
+        keep: bool = False,
+        before_line: Callable[[int], None] | None = None,
+    ) -> None:
+        """`before_line(n)` runs before the request capture's line n is
+        written, under the capture's lock, so whatever it orders against
+        the lines sees them one at a time and in order."""
         self.root = root
         self.otlp = root / "otlp"
         self.swept = root / "swept"
@@ -74,11 +84,20 @@ class Capture:
         # first, and to each telemetry file; each request's note by its line,
         # as the judge reports a hit.
         self._written = 0
+        self._before_line = before_line
         self._otlp_written: dict[str, int] = dict.fromkeys(SIGNALS, 0)
         self.notes: dict[int, RequestNote] = {}
         with self._lock:
-            self._append(self.requests, _request_line({"schema": REQUESTS_SCHEMA}))
-            self._written += 1
+            self._write_request(_request_line({"schema": REQUESTS_SCHEMA}))
+
+    def _write_request(self, data: bytes) -> int:
+        """Append one line to the request capture, with the lock held;
+        returns its 1-based line number."""
+        if self._before_line is not None:
+            self._before_line(self._written + 1)
+        self._append(self.requests, data)
+        self._written += 1
+        return self._written
 
     @staticmethod
     def _append(path: Path, line: bytes) -> None:
@@ -113,9 +132,7 @@ class Capture:
         the judge names."""
         data = _request_line(record)
         with self._lock:
-            self._append(self.requests, data)
-            self._written += 1
-            line = self._written
+            line = self._write_request(data)
             self._handling.line = line
             self.notes[line] = RequestNote(
                 self.flow,

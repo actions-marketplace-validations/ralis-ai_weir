@@ -446,7 +446,7 @@ class ModelApi:
             flow = self._flow
             if mark is not None:
                 self._call_of[mark.id] = call_id
-        self.attempts.issue(call_id, mark, flow, name, name in names)
+        self.attempts.issue(call_id, mark, flow, name, name in names, self._line())
         return call_id
 
     def _seen(self, offered: Offered, places: Carried, first: Mapping[str, str]) -> None:

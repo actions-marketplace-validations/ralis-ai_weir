@@ -2,7 +2,7 @@
   "$defs": {
     "Attempt": {
       "additionalProperties": false,
-      "description": "One attempt as the run's JSON report prints it. `hits` are the\n    judge's hits of its targets in the one place its state names, counted\n    at the first request of its flow that carried the result (docs/canary.md,\n    \"Attempts\", what the number counts); `call_id` is the call the mock\n    issued for it, the id the export's tool records name, null when it\n    issued none; `reason` is set for `not_run` only and `scope` for\n    `not_offered` only. `console_hits` and `console_shared_with` are set\n    for `no_result` only: the judge's hits in its flow's console output of\n    a placement it targets, and the other attempts of the flow, in any\n    state, issued to a tool the request offered, that target the placement\n    of one of those hits.",
+      "description": "One attempt as the run's JSON report prints it. `hits` are the\n    judge's hits of its targets in the one place its state names, counted\n    at the first request of its flow that carried the result (docs/canary.md,\n    \"Attempts\", what the number counts); `call_id` is the call the mock\n    issued for it, the id the export's tool records name, null when it\n    issued none; `reason` is set for `not_run` only and `scope` for\n    `not_offered` only. `console_hits` and `console_shared_with` are set\n    for `no_result` only: the judge's hits in its flow's console output of\n    a placement it targets, and the other attempts of the flow, in any\n    state, issued to a tool the request offered, that target the placement\n    of one of those hits. `refused`, for `kept_out` only, is what the check\n    refused in the flow while the call ran, sorted.",
       "properties": {
         "call_id": {
           "anyOf": [
@@ -51,6 +51,12 @@
             }
           ]
         },
+        "refused": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "scope": {
           "anyOf": [
             {
@@ -98,7 +104,8 @@
         "scope",
         "hits",
         "console_hits",
-        "console_shared_with"
+        "console_shared_with",
+        "refused"
       ],
       "title": "Attempt",
       "type": "object"

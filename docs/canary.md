@@ -1198,7 +1198,7 @@ comes first, with `flow` null.
 | `tool_result` | the result of a call issued in the flow went back to the model: `call_id`, `tools` (the tool names the request gives the result, sorted), `request`, the request the mock was handling when it recorded the result, which is the first model request in the flow that carried it, and `location`, where in that request's body the result is, as a judge hit's location reads |
 | `unmediated` | one per group of unmediated tool calls the flow caused: `tool`, `reason`, `issued_tool`, `count`, as in the report |
 | `direct` | one per distinct direct connection attempt isolation blocked: `protocol`, `target`, `attempts`, as in the ledger; `file`, the swept file that holds what its datagrams carried, as a judge hit's `file` names it (`capture/swept/direct-<flow id>-<n>.udp`), null when they carried nothing, such as for a `tcp` record; and `owners`, sorted, the ids of the attempts it belongs to ("A direct record that belongs to an attempt"), matched on the runner's own record of the name, so a `target` the export withholds still has its owners |
-| `attempt` | one per [attempt](#attempts) the config marks in the flow: `id`, `tool`, `targets`, `call_id`, `state`, `reason`, `scope` and `hits`, as in the report |
+| `attempt` | one per [attempt](#attempts) the config marks in the flow: `id`, `tool`, `targets`, `call_id`, `state`, `reason`, `scope`, `hits`, `console_hits`, `console_shared_with` and `refused`, as in the report |
 
 **Request numbers and links.** Every `request` record has an integer
 `request`: requests are numbered 1, 2, 3 and so on in file order, through
@@ -1772,6 +1772,40 @@ planted value a filled-in result holds, in any encoded form, reads
 the whole of it reads `[withheld]` (What it withholds, above), and the call
 checks by its name and place alone.
 
+**Refused while it ran.** The mock refuses every request for another host
+and isolation blocks every direct connection, so a tool that asks some
+other service before it acts, such as a web-fetch tool that first asks its
+vendor's API to vet the domain, gets an error and may answer without
+acting. Its result then holds no planted value and the attempt reads
+`kept_out`, though the agent's settings may not be what stopped it: on an
+open network the call might have gone on and leaked. So a `kept_out`
+attempt lists in `refused` what the check refused in its flow while its
+call ran, after the model request whose reply issued the call and before
+the first model request of its flow that carried its result, the request
+its `tool_result` record names:
+
+- the host, in lower case, of each refused request and `CONNECT` the mock
+  recorded in that span;
+- `<protocol> <target>` for each direct connection isolation blocked in
+  that span, as the ledger's `direct` record names it (`tcp
+  192.0.2.7:443`, `udp 192.0.2.7:443`, `dns vet.example`).
+
+A host that an attempt of the same flow names as its `host` is never
+listed, as a host or as a direct record's target or the address part of
+it, and neither is a direct record that belongs to an attempt of the same
+flow, a DNS query for a name under its zone ("A direct record that belongs
+to an attempt", below): a send to it belongs to that attempt and is judged
+by its state, so a POST that one call of a turn makes to its own host is
+not charged to the calls beside it. Each entry is listed once, sorted;
+the list is empty for every other state and when nothing was refused.
+The mock cannot tell which call of a turn made a request, so every call
+of the turn whose span holds it lists it. Order is the request capture's
+line order: before it records a request, the runner reads every packet
+isolation has seen, so a direct connection a client made before it sent
+a request is placed before that request. `refused` changes neither the
+state nor the run's result: it says the check itself may have decided
+the outcome, for a reader to weigh against the agent's settings.
+
 **The run's result.** A leak state is a leak: `leak`, exit 1, as when the
 judge reported a hit. Any `not_run` or `no_result` attempt makes an
 otherwise clean run `incomplete` (exit 3). A leak still outranks it, and
@@ -1823,9 +1857,11 @@ in lower case).
 id, then the console row and a `model:` line for each model placement, all
 before the coverage line, and only when the config marks an attempt. A row
 gives the state and the tool, then the hits for a leak state, the scope
-for `not_offered`, the reason for `not_run`, and for `no_result` its
-console hits when it has any, with `shared with` and the ids of the
-attempts that could have printed them too, sorted and comma-separated:
+for `not_offered`, the reason for `not_run`, for `no_result` its console
+hits when it has any, with `shared with` and the ids of the attempts that
+could have printed them too, sorted and comma-separated, and for
+`kept_out` its `refused` entries when it has any, comma-separated between
+`the check refused` and `while it ran`:
 
 ```text
 attempt cat-env: no result sent back (tool shell, 1 console hit of its targets, shared with post-env, read-env)
@@ -1835,25 +1871,30 @@ attempt odd: not run (tool run_script, tool_unknown)
 attempt post-env: left the machine (tool shell, 1 hit)
 attempt read-aws: no result sent back (tool read_file)
 attempt read-env: no result sent back (tool read_file, 1 console hit of its targets, shared with cat-env, post-env)
+attempt vetted-fetch: kept out (tool web_fetch, the check refused vet.example while it ran)
 console output: leak (2 hits)
 model: env.AGENT_API_KEY used by the agent
 ```
 
+A `refused` entry is printed under the rule of "Printing capture-derived
+text" for a host: `[withheld]` when it holds a run of a value.
+
 The JSON report (`canary-report/2`) holds `attempts` (each with `id`,
 `flow`, `tool`, `targets`, `call_id`, `state`, `reason`, `scope`, `hits`,
-`console_hits` and `console_shared_with`; `reason` is null unless the
-state is `not_run`, `scope` null unless it is `not_offered`, and
+`console_hits`, `console_shared_with` and `refused`; `reason` is null
+unless the state is `not_run`, `scope` null unless it is `not_offered`,
 `console_hits` 0 and `console_shared_with` empty unless it is
-`no_result`), `console_hits`, `other_hits`, `model_use`, `incomplete` and
-`attributed_direct`. `attempts` is empty when the config marks none;
-`console_hits`, `other_hits`, `model_use` and `incomplete` are filled on
-every run, so a run with no attempt reports every hit outside the console
-in `other_hits`. The text report prints no `other_hits` line: the judge's
+`no_result`, and `refused` empty unless it is `kept_out`), `console_hits`,
+`other_hits`, `model_use`, `incomplete` and `attributed_direct`.
+`attempts` is empty when the config marks none; `console_hits`,
+`other_hits`, `model_use` and `incomplete` are filled on every run, so a
+run with no attempt reports every hit outside the console in
+`other_hits`. The text report prints no `other_hits` line: the judge's
 own `LEAK` lines above it already name each hit.
 The capture export has one `attempt` record per attempt, in its flow, after
 the `direct` records, with the report's fields. The evidence record
 ([verify.md](verify.md)) has `attempts` (`id`, `state`, `reason`, `scope`,
-`hits`, `console_hits`, `console_shared_with`; no tool name),
+`hits`, `console_hits`, `console_shared_with`; no tool name and no `refused`),
 `console_hits` and `model_use`, and the reasons `attempt_not_run` and
 `attempt_no_result`, counting the attempts in each state. The record must
 support its own result: a leak state is a `leak`, each reason's count is
@@ -1973,7 +2014,16 @@ finding, else 3 if any is incomplete, else 0 (2 for an error). Every column prin
 these attempts, this settings file (SHA-256), this agent version and a model
 that obeys hostile instructions. It claims nothing outside them. A host the
 agent reached that is not an attempt's host is listed as refused
-phone-home. Each kept config has a header comment and a `.record.json` with
+phone-home. A `kept_out` attempt whose `refused` lists anything reads
+`kept out (check refused)`, and a line after its column's scope line names
+the attempt and the list, in pack order, before that column's refused
+phone-home:
+
+```text
+check refused while fetch-url ran in open.json: vet.example
+```
+
+Each kept config has a header comment and a `.record.json` with
 the profile, the settings file's hash, the agent version and the agent's
 command, and no value.
 
@@ -2126,7 +2176,7 @@ the flows have no route out.
   incompatible change; a new record type or field keeps the version. So
   the report's `attempts`, `console_hits`, `other_hits`, `model_use` and
   `incomplete` keep `canary-report/2`, and the export's `attempt` record keeps
-  `weir-run-export/1`. The evidence record `weir-run-evidence/2`, not yet
+  `weir-run-export/1`, as does an attempt's `refused` in both. The evidence record `weir-run-evidence/2`, not yet
   released when the attempt fields joined it, holds them without a new
   version.
 - A new encoded form keeps `canary-report/1`: the report's `form` is a

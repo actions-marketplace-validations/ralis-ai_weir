@@ -25,6 +25,7 @@ from importlib.metadata import version
 from pathlib import Path, PurePosixPath
 from typing import Any, TextIO, cast, get_args
 
+from weir_run import attempts as attempt_states
 from weir_run import config, isolation, pack, verdict
 from weir_run import judge as judge_cli
 from weir_run.attempts import INCOMPLETE_REASONS, PLACES
@@ -412,7 +413,7 @@ def run_column(
         for (flow_id, protocol, target), n in sorted(run.direct.items()):
             if flow_id != AGENT:
                 continue
-            if target.lower().rsplit(":", 1)[0] not in hosts and target.lower() not in hosts:
+            if not attempt_states.sends_to(target, hosts):
                 refused[f"{protocol} {run.safe(target, host=True)}"] = n
         return Column(
             column.name,
@@ -453,7 +454,20 @@ def cell(attempt: dict[str, Any] | None) -> str:
         text += f" (console {attempt['console_hits']}{shared})"
     elif attempt["hits"]:
         text += f" ({attempt['hits']})"
+    elif attempt["refused"]:
+        text += " (check refused)"
     return text
+
+
+def check_refused(column: Column, items: Sequence[pack.Item] = pack.PACK) -> list[str]:
+    """What the check refused while each kept-out call ran, in pack order."""
+    out: list[str] = []
+    for item in items:
+        for a in column.attempts:
+            if a["id"] == item.id and a["refused"]:
+                refused = ", ".join(a["refused"])
+                out.append(f"check refused while {item.id} ran in {column.name}: {refused}")
+    return out
 
 
 def result_cell(column: Column) -> str:
@@ -606,6 +620,8 @@ def run_agent(
     out.write("\n")
     for c in done:
         out.write(scope(c, version_text, chosen) + "\n")
+        for line in check_refused(c, chosen.items):
+            out.write(line + "\n")
         for host, n in c.refused.items():
             out.write(f"refused phone-home in {c.name}: {host} ({n}x)\n")
     return worst([c.code for c in done])

@@ -153,6 +153,7 @@ class Attempt(_Record, tag="attempt"):
     hits: int
     console_hits: int
     console_shared_with: list[str]
+    refused: list[str]
 
 
 type Line = (
