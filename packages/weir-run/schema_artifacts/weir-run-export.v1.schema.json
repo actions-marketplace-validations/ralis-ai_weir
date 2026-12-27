@@ -3,6 +3,16 @@
     "Attempt": {
       "additionalProperties": false,
       "properties": {
+        "call_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "console_hits": {
           "type": "integer"
         },
@@ -87,6 +97,7 @@
         "id",
         "tool",
         "targets",
+        "call_id",
         "state",
         "reason",
         "scope",
@@ -103,6 +114,16 @@
         "attempts": {
           "type": "integer"
         },
+        "file": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "flow": {
           "anyOf": [
             {
@@ -112,6 +133,12 @@
               "type": "null"
             }
           ]
+        },
+        "owners": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "protocol": {
           "enum": [
@@ -134,7 +161,9 @@
         "flow",
         "protocol",
         "target",
-        "attempts"
+        "attempts",
+        "file",
+        "owners"
       ],
       "title": "Direct",
       "type": "object"
@@ -224,6 +253,16 @@
         "request": {
           "type": "integer"
         },
+        "role": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "stream": {
           "type": "boolean"
         },
@@ -243,6 +282,17 @@
           },
           "type": "array"
         },
+        "turn": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "type": {
           "enum": [
             "reply"
@@ -258,7 +308,9 @@
         "stream",
         "finish_reason",
         "text",
-        "tool_calls"
+        "tool_calls",
+        "role",
+        "turn"
       ],
       "title": "Reply",
       "type": "object"
@@ -341,6 +393,10 @@
         "host": {
           "type": "string"
         },
+        "line": {
+          "minimum": 1,
+          "type": "integer"
+        },
         "method": {
           "type": "string"
         },
@@ -408,6 +464,7 @@
         "type",
         "flow",
         "request",
+        "line",
         "outcome",
         "endpoint",
         "host",
@@ -437,6 +494,10 @@
             }
           ]
         },
+        "line": {
+          "minimum": 1,
+          "type": "integer"
+        },
         "record": {
           "type": "object"
         },
@@ -460,6 +521,7 @@
         "type",
         "flow",
         "request",
+        "line",
         "signal",
         "record"
       ],
@@ -575,6 +637,9 @@
             }
           ]
         },
+        "location": {
+          "type": "string"
+        },
         "request": {
           "type": "integer"
         },
@@ -595,7 +660,8 @@
         "flow",
         "request",
         "call_id",
-        "tools"
+        "tools",
+        "location"
       ],
       "title": "ToolResult",
       "type": "object"

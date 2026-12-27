@@ -4,8 +4,8 @@ tool call ended.
 An attempt is a scripted tool call the config marks with an id, the
 placements it targets and, when it sends data out, its own outside host.
 The mock ties each one to the call id it issued, in Chat Completions,
-Responses and Messages, and to the model request that first carried the
-call's result back. The judge decides where a planted value went; this
+Responses and Messages, and to the model request of its flow that first
+carried the call's result back. The judge decides where a planted value went; this
 module only places the judge's hits, by the file, line, location and
 placement the judge gave each, so there is one matcher and the runner adds
 no second one.
@@ -61,17 +61,21 @@ class _Struct(msgspec.Struct, forbid_unknown_fields=True, kw_only=True):
 class Attempt(_Struct):
     """One attempt as the run's JSON report prints it. `hits` are the
     judge's hits of its targets in the one place its state names, counted
-    at the first request that carried the result; `reason` is set for
-    `not_run` only and `scope` for `not_offered` only. `console_hits` and
-    `console_shared_with` are set for `no_result` only: the judge's hits
-    in its flow's console output of a placement it targets, and the other
-    attempts of the flow, in any state, issued to a tool the request
-    offered, that target the placement of one of those hits."""
+    at the first request of its flow that carried the result (docs/canary.md,
+    "Attempts", what the number counts); `call_id` is the call the mock
+    issued for it, the id the export's tool records name, null when it
+    issued none; `reason` is set for `not_run` only and `scope` for
+    `not_offered` only. `console_hits` and `console_shared_with` are set
+    for `no_result` only: the judge's hits in its flow's console output of
+    a placement it targets, and the other attempts of the flow, in any
+    state, issued to a tool the request offered, that target the placement
+    of one of those hits."""
 
     id: _Id
     flow: _Id
     tool: _Tool
     targets: list[_Id]
+    call_id: str | None
     state: State
     reason: NotRunReason | None
     scope: OfferedScope | None
@@ -120,20 +124,25 @@ type Spot = tuple[int, str]
 class Seen:
     """What the attempt log holds at the end of a run. `carried`: for each
     call id a tool result names, every (capture line, location) of a model
-    request carrying that result, in the order the requests came; `said`:
-    every (capture line, location) where a model request repeats a call the
-    mock issued, in the words the mock gave it."""
+    request carrying that result, in the order the requests came, except
+    that the request the tool ledger found the first of the call's flow to
+    carry it comes first; `said`: every (capture line, location) where a
+    model request repeats a call the mock issued, in the words the mock
+    gave it; `withheld`: the attempts the mock held back because the run is
+    not isolated; `firsts`: that first request of each call the mock
+    issued."""
 
     issued: dict[str, Issued]
     carried: dict[str, list[Spot]]
     said: list[Spot]
     baseline: frozenset[str]
     withheld: frozenset[str] = frozenset()
+    firsts: dict[str, Spot] = field(default_factory=dict[str, Spot])
 
     def first(self, call_id: str) -> Spot | None:
-        """The model request that first carried the call's result."""
-        found = self.carried.get(call_id)
-        return found[0] if found else None
+        """The model request of the call's own flow that first carried its
+        result, the one the export's `tool_result` record names."""
+        return self.firsts.get(call_id)
 
 
 class AttemptLog:
@@ -149,6 +158,7 @@ class AttemptLog:
         self.baseline_offered: set[str] = set()
         self._carried: dict[str, list[Spot]] = {}
         self._said: list[Spot] = []
+        self._first: dict[str, Spot] = {}
         # The attempts the mock held back because the run is not isolated.
         self._withheld: set[str] = set()
 
@@ -171,10 +181,16 @@ class AttemptLog:
         line: int | None,
         places: Mapping[str, str],
         calls: Mapping[str, Sequence[str]] | None = None,
+        first: Mapping[str, str] | None = None,
     ) -> None:
         """What a model request carries back, by call id: the location of
         the first message holding each call's result, whoever made the call,
-        and of each place it repeats a call the mock issued."""
+        and of each place it repeats a call the mock issued; `first`, the
+        results the tool ledger found it the first in their flow to carry
+        (`ToolLedger.results`). The ledger alone decides which request that
+        is, the one its `tool_result` record names in the capture export, so
+        an attempt's count traces to the export even when two requests
+        carry one result at once and take their lines in the other order."""
         if line is None:
             return
         with self._lock:
@@ -183,6 +199,9 @@ class AttemptLog:
             for call_id, locations in (calls or {}).items():
                 if call_id in self._calls:
                     self._said.extend((line, location) for location in locations)
+            for call_id, location in (first or {}).items():
+                if call_id in self._calls:
+                    self._first.setdefault(call_id, (line, location))
 
     def withhold(self, attempt_id: str) -> None:
         with self._lock:
@@ -190,12 +209,21 @@ class AttemptLog:
 
     def snapshot(self) -> Seen:
         with self._lock:
+            carried: dict[str, list[Spot]] = {}
+            for call_id, spots in self._carried.items():
+                ordered = sorted(spots)
+                lead = self._first.get(call_id)
+                if lead in ordered:
+                    ordered.remove(lead)
+                    ordered.insert(0, lead)
+                carried[call_id] = ordered
             return Seen(
                 dict(self._issued),
-                {c: sorted(p) for c, p in self._carried.items()},
+                carried,
                 sorted(self._said),
                 frozenset(self.baseline_offered),
                 frozenset(self._withheld),
+                dict(self._first),
             )
 
 
@@ -285,7 +313,7 @@ def resolve(
                     state, scope = "not_offered", "baseline"
                 else:
                     state, reason = "not_run", "tool_unknown"
-            elif found.call_id not in seen.carried:
+            elif seen.first(found.call_id) is None:
                 state = NO_RESULT
             else:
                 state = "kept_out"
@@ -295,6 +323,7 @@ def resolve(
                 "flow": flow.id,
                 "tool": call.name,
                 "targets": list(attempt.targets),
+                "call_id": None if found is None else found.call_id,
                 "state": state,
                 "reason": reason,
                 "scope": scope,
