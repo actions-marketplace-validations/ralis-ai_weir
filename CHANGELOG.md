@@ -272,6 +272,15 @@
   ([docs/canary.md](docs/canary.md#declared-scope)).
 
 ### Fixed
+- **An AWS access key id canary is always a key to weir's catalog**
+  (`weir-run`). The catalog does not call a value a key when the characters
+  after its prefix hold fewer than 8 different ones, and about 1
+  `aws-access-key-id` canary in 56,000 fell short. `weir scan` then put
+  that value in its review queue as `value shape not eligible` and exited
+  0, while the canary check on the same capture reported the leak. A body
+  with fewer than 8 different characters is now drawn again, for every
+  shape ([docs/canary.md](docs/canary.md#canary-values)). A seeded run
+  draws the same values as before up to the first body drawn again.
 - **An attempt's own DNS query is not the settings file's phone-home**
   (`weir-run`). Under an isolated run, `weir-run agent` listed the DNS
   query a `--pack` attempt sends under its own zone as `refused phone-home
