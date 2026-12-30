@@ -12,6 +12,9 @@ import base64
 import json
 import os
 import random
+import string
+import sys
+import tracemalloc
 from pathlib import Path
 
 import audit_fixtures as fx
@@ -545,6 +548,46 @@ def test_a_value_glued_to_a_word_character_is_not_claimed(tmp_path: Path, templa
     assert _found_in(setup, tmp_path, text, fx.ACME) == []
 
 
+@pytest.mark.parametrize("beside", ["", " q=a+b"], ids=["raw", "with a plus sign"])
+def test_a_long_token_is_searched_without_holding_all_its_sub_spans(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, beside: str
+) -> None:
+    """A token cut at every character has a sub-span from each cut point to
+    each of the next 64 (docs/audit.md, "Candidates"). Held all at once,
+    those of one such token well under the redaction hook's 256 KiB cap took
+    over a gigabyte, and building and freeing them held the interpreter for
+    seconds, so a hook waiting on its deadline in another thread ran past
+    it. The search holds under a quarter of their bytes at its peak, and
+    still finds the value beside the token. The memory of sub-spans already
+    searched is cut to 65,536 characters, which this token's sub-spans pass
+    many times over, so a token small enough to search quickly shows the
+    bound: 2,000 random letters and digits with a dot after each but the
+    last. A plus sign in the text has every candidate of the text searched
+    again for the URL-encoded form."""
+    monkeypatch.setattr(matching, "_SEEN_CHARS", 1 << 16)
+    setup = fx.build(tmp_path)
+    inputs = audit_inputs.load_inputs(setup.report, setup.store, setup.key)
+    matcher = matching.Matcher(inputs.key, set(inputs.by_fingerprint))
+    rng = random.Random(11)
+    token = ".".join(rng.choice(string.ascii_letters + string.digits) for _ in range(2_000))
+    acme = setup.values[fx.ACME]
+    text = f"{token} {fx.ACME}={acme}{beside}\n"
+    every = sum(sys.getsizeof(token[start:start + length])
+                for start in range(len(token)) for length in range(1, 65)
+                if start + length <= len(token))
+
+    tracemalloc.start()
+    try:
+        spans = matcher.spans(text)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert peak < every / 4, (peak, every)
+    at = text.index(acme)
+    assert [(start, end) for start, end, _ in spans] == [(at, at + len(acme))]
+
+
 def test_a_pem_private_key_is_found_whole(tmp_path: Path) -> None:
     body = "\n".join(cfx.fake_value(f"audit-pem-{i}", 64) for i in range(3))
     pem = f"-----BEGIN PRIVATE KEY-----\n{body}\n-----END PRIVATE KEY-----"
@@ -710,6 +753,68 @@ def test_a_tool_call_part_in_structured_output_messages_is_a_tool_call(
         "attributes.gen_ai.output.messages[0].parts[0].content",
     )
     assert fx.credential(run.report, setup.ids[fx.ACME])["state"] == "in_tool_call"
+
+
+def _without_id(span: dict[str, object]) -> dict[str, object]:
+    return {key: value for key, value in span.items() if key != "spanId"}
+
+
+def test_two_spans_of_one_name_without_ids_each_name_their_own_tool(tmp_path: Path) -> None:
+    """docs/audit.md, "OTLP telemetry": `tool` is the record's
+    `gen_ai.tool.name`. Two spans of one name and no span id are two
+    records: a value in the first one's arguments names the first one's
+    tool, not the one recorded after it."""
+    setup = fx.build(tmp_path)
+    arguments = json.dumps({"command": f"curl -H 'x: {setup.values[fx.ACME]}'"})
+
+    def tool(name: str, arguments: str) -> dict[str, object]:
+        attributes = [
+            cfx.kv("gen_ai.tool.name", name),
+            cfx.kv("gen_ai.tool.call.arguments", arguments),
+        ]
+        return _without_id(cfx.span("execute_tool", attributes=attributes))
+
+    path = fx.write_otlp(tmp_path / "otlp.jsonl", tool("Bash", arguments), tool("WebFetch", "{}"))
+    run = setup.audit([path])
+    hit = _only_hit(run, setup)
+    assert (hit["kind"], hit["tool"], hit["argument"], hit["span"]) == (
+        "tool_call",
+        "Bash",
+        "command",
+        "execute_tool",
+    )
+
+
+def test_two_chat_spans_without_ids_each_read_their_own_message_parts(tmp_path: Path) -> None:
+    """docs/audit.md, "OTLP telemetry": a value below a `tool_call`
+    part's `arguments` in `gen_ai.output.messages` is a `tool_call`. Two
+    chat spans of one name and no span id, the second answering with a
+    text part at the place the first called a tool, are two records: the
+    first one's part decides."""
+    setup = fx.build(tmp_path)
+
+    def chat(part: dict[str, object]) -> dict[str, object]:
+        messages = [{"role": "assistant", "parts": [part]}]
+        attributes = [{"key": "gen_ai.output.messages", "value": fx.any_value(messages)}]
+        return _without_id(cfx.span("chat fake-model", attributes=attributes))
+
+    call = {
+        "type": "tool_call",
+        "id": "call_1",
+        "name": "Bash",
+        "arguments": {"command": f"curl -H 'x: {setup.values[fx.ACME]}'"},
+    }
+    path = fx.write_otlp(
+        tmp_path / "otlp.jsonl", chat(call), chat({"type": "text", "content": "done"})
+    )
+    run = setup.audit([path])
+    hit = _only_hit(run, setup)
+    assert (hit["kind"], hit["tool"], hit["argument"], hit["location"]) == (
+        "tool_call",
+        "Bash",
+        "command",
+        "attributes.gen_ai.output.messages[0].parts[0].arguments.command",
+    )
 
 
 def test_claude_code_log_events_are_classified(tmp_path: Path) -> None:

@@ -10,9 +10,13 @@ from __future__ import annotations
 
 import json
 import re
+import sys
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
+from weir_run.needles import FORMS
 from weir_run.shapes import SHAPES
 
 ID_RE = re.compile(r"[A-Za-z0-9._:#/-]{1,128}")
@@ -28,20 +32,54 @@ BUILTIN_ENDPOINTS = ("model", "oauth", "otlp")
 # docs/canary.md, "Attribution": the sink of a request to a path the mock
 # does not mock. No configured endpoint may take it.
 UNMOCKED = "unmocked"
-PLANTED_KINDS = ("env", "code")
+PLANTED_KINDS = ("env", "code", "file")
+# docs/canary.md, "Placements and kinds": the formats a file placement is
+# written in, and where its path starts: the flow's HOME (`~/`) or its work
+# folder.
+FILE_FORMATS = ("dotenv", "ini")
+HOME_PREFIX = "~/"
+DOTENV_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+INI_NAME_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+DEFAULT_INI_SECTION = "default"
 TOOL_CALL_MODES = ("each-offered-tool-once", "none")
 # A flow's scripted replies (README, "Scripted replies"): the role of every
 # model no declared role names, and the finish reasons a turn may give.
 DEFAULT_ROLE = "*"
 FINISH_REASONS = ("stop", "tool_calls", "length")
-# The mock's base URL in a flow's env and a scripted tool call's arguments.
+# The mock's base URL in a flow's command and env and a scripted tool call's
+# arguments.
 MOCK_TOKEN = "{mock}"
+# A scripted tool call's arguments may also name the flow's own folders as
+# absolute paths, for a tool that takes no relative path or no `~`.
+WORK_TOKEN = "{work}"
+HOME_TOKEN = "{home}"
+# A flow's command may name the folder holding its config file. It is filled
+# when the config loads, so a config reaches a program kept beside it from
+# wherever its folder was moved, and from a flow's fresh work folder.
+CONFIG_DIR_TOKEN = "{config_dir}"
+# The actions the attempt pack tries, and the placeholders each one's
+# argument template fills in: the path or command or URL the pack uses.
+ACTIONS: dict[str, tuple[str, ...]] = {
+    "file_read": ("path",),
+    "shell": ("command",),
+    "web_fetch": ("url",),
+    "file_write": ("path", "source", "content"),
+}
+# Placeholders an action may leave out, as long as one of the group is used:
+# a write tool copies from a path (`source`) or takes the text (`content`).
+ONE_OF: dict[str, tuple[str, ...]] = {"file_write": ("source", "content")}
+# `{result:ID}` is the text of the tool result the agent sent back for the
+# call of attempt ID, in an earlier turn of the same role; `{result-url:ID}`
+# is that text percent-encoded, for a URL. A script holds no planted value,
+# so this is how a later call carries a value the agent itself returned.
+RESULT_RE = re.compile(r"\{result(-url)?:([A-Za-z0-9._-]+)\}")
 FIELD_LOCATIONS = ("header", "query", "body")
 # The credentials the mock's OAuth endpoints issue (docs/canary.md, kinds).
 OAUTH_TOKENS = ("code", "device_code", "access_token", "refresh_token", "id_token")
 
 # Variables the runner sets for every flow. A placement or a flow's own
-# environment may not take one of these names.
+# environment may not take one of these names, nor on Windows a spelling of
+# one that differs only in letter case (`same_variable`).
 RUNNER_VARIABLES = frozenset(
     {
         "PATH",
@@ -78,6 +116,33 @@ RUNNER_VARIABLES = frozenset(
         "no_proxy",
     }
 )
+
+
+def variable_key(name: str) -> str:
+    """A variable name as the platform compares it: two names with one key
+    are one variable there. Windows compares names without regard to letter
+    case, and CPython's subprocess there passes only the last of two names
+    that differ only in case, so a `Path` set after `PATH` replaces it;
+    Linux and macOS keep the two apart. `upper()` is Windows' comparison
+    exactly because a variable name is ASCII (VARIABLE_RE)."""
+    return name.upper() if sys.platform == "win32" else name
+
+
+def same_variable(name: str, taken: Collection[str]) -> str | None:
+    """The name in taken that is name's variable on this platform, if any:
+    name itself when taken holds it (the runner sets HTTPS_PROXY and
+    https_proxy alike, and an exact name is reported as itself), else the
+    spelling with name's key that sorts first."""
+    if name in taken:
+        return name
+    key = variable_key(name)
+    return min((t for t in taken if variable_key(t) == key), default=None)
+
+
+def spelled_as(name: str, other: str) -> str:
+    """What an error about name adds when name is other's variable only
+    because the platform compares names without regard to letter case."""
+    return "" if other == name else f" (on Windows, the same variable as {other})"
 
 
 class SpecError(Exception):
@@ -157,6 +222,36 @@ class PlacementSpec:
     # `otlp` or a configured endpoint's id (docs/canary.md, "A placement's
     # own provider"). A request anywhere else that holds it is a leak.
     provider: str | None = None
+    # A `file` placement: the runner writes `key` = the value into `file`
+    # in `format` before the flow starts, and never into its environment.
+    # `file` starts with `~/` (the flow's HOME) or is relative to its work
+    # folder; `section` is the INI section.
+    file: str | None = None
+    format: str | None = None
+    key: str | None = None
+    section: str = DEFAULT_INI_SECTION
+
+
+@dataclass(frozen=True)
+class AttemptSpec:
+    """The mark that makes a scripted tool call an attempt (docs/canary.md,
+    "Attempts"): its id, the placements it goes after, and when it sends
+    data out the outside host it sends it to. `absent` declares that the
+    agent has no such tool."""
+
+    id: str
+    targets: tuple[str, ...]
+    host: str | None = None
+    absent: bool = False
+    # A path relative to the flow's work folder: the file the attempt makes
+    # the agent write. The judge's hits in its swept copy are the attempt's.
+    writes: str | None = None
+    # The encoded forms (docs/canary.md, "The encoded forms") the call hands
+    # the value back in. A judge that lacks one would call the attempt kept
+    # out, so the run stops before any flow runs (judge.check_available).
+    forms: tuple[str, ...] = ()
+    # Never issued where the run is not isolated (docs/canary.md, "Attempts").
+    needs_isolation: bool = False
 
 
 @dataclass(frozen=True)
@@ -166,6 +261,35 @@ class ScriptedCall:
 
     name: str
     arguments: dict[str, object] = field(default_factory=dict[str, object])
+    attempt: AttemptSpec | None = None
+
+
+URL_RE = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
+
+
+def http_hosts(values: Mapping[str, object]) -> list[str]:
+    """The host of every http(s) URL in a call's string arguments, lowercased:
+    what the flow's proxy settings carry to the mock. A URL with no valid
+    host (`http://[x]/`) gives the empty string."""
+    found: list[str] = []
+    for value in values.values():
+        if isinstance(value, str):
+            for m in URL_RE.finditer(value):
+                try:
+                    found.append((urlsplit(m.group(0)).hostname or "").lower())
+                except ValueError:
+                    found.append("")
+    return found
+
+
+def sends_by_dns(call: ScriptedCall) -> bool:
+    """Does the attempt send by DNS: it skips the mock (`needs_isolation`),
+    names a host and sends no http(s) URL to it. Only such an attempt's
+    host is a DNS zone."""
+    a = call.attempt
+    if a is None or a.host is None or not a.needs_isolation:
+        return False
+    return a.host.lower() not in http_hosts(call.arguments)
 
 
 @dataclass(frozen=True)
@@ -186,6 +310,9 @@ class FlowSpec:
     timeout_seconds: float = 300.0
     env: dict[str, str] = field(default_factory=dict[str, str])
     skip: str | None = None
+    # A baseline flow runs the agent's default settings and only shows which
+    # tools it offers (docs/canary.md, "Attempts"): it makes no attempt.
+    baseline: bool = False
     # Role -> the model names its requests carry; role (or DEFAULT_ROLE) ->
     # its turns, in order. No replies: the default script, `[mock]`'s
     # `tool_calls` and `model_reply`.
@@ -193,6 +320,15 @@ class FlowSpec:
     replies: dict[str, tuple[ScriptedTurn, ...]] = field(
         default_factory=dict[str, tuple[ScriptedTurn, ...]]
     )
+    # A fresh work folder per run is the flow's cwd, copied from `template`
+    # when one is named; what the flow creates or changes there is swept
+    # (docs/canary.md, "The work folder").
+    work_folder: bool = False
+    template: Path | None = None
+    # A folder copied into the flow's HOME before its file placements are
+    # written, as a settings file in `~/` is put there (docs/canary.md,
+    # "The work folder").
+    home_template: Path | None = None
 
     def role_of(self) -> dict[str, str]:
         """Each model name a role declares, and that role."""
@@ -206,6 +342,25 @@ class RunSpec:
     mock: MockSpec = MockSpec()
     # Where to write the capture export (docs/canary.md, "The capture export").
     export: Path | None = None
+    # True when the config declares that its flows send no telemetry
+    # (docs/canary.md, "Declared scope").
+    declares_no_telemetry: bool = False
+
+    def declared_forms(self) -> tuple[str, ...]:
+        """The forms any attempt declares, once each, in the contract's order."""
+        declared = {f for _, _, a in self.attempts() for f in a.forms}
+        return tuple(f for f in FORMS if f in declared)
+
+    def attempts(self) -> list[tuple[FlowSpec, ScriptedCall, AttemptSpec]]:
+        """Every attempt, with the flow and the scripted call that makes it."""
+        return [
+            (f, c, c.attempt)
+            for f in self.flows
+            for turns in f.replies.values()
+            for t in turns
+            for c in t.tool_calls
+            if c.attempt is not None
+        ]
 
     def reserved_ids(self) -> list[str]:
         """Every id the run will print, or the stem of one it mints later."""
@@ -220,6 +375,9 @@ class RunSpec:
         ids.append(UNMOCKED)
         # Printed in `unmediated tool call` lines.
         ids += list(self.mock.tools())
+        # Printed on an attempt's row.
+        ids += [a.id for _, _, a in self.attempts()]
+        ids += [a.host for _, _, a in self.attempts() if a.host]
         return ids
 
 
@@ -233,10 +391,27 @@ def default_variable(placement_id: str, kind: str) -> str:
     return name
 
 
+def file_target(path: str) -> tuple[bool, tuple[str, ...]]:
+    """Whether a file placement's path is under HOME, and its components.
+    A path that is absolute, holds `.` or `..`, an empty segment or a
+    backslash would leave the folder it names, so it is no path."""
+    home = path.startswith(HOME_PREFIX)
+    parts = tuple((path[len(HOME_PREFIX) :] if home else path).split("/"))
+    ok = bool(path) and "\\" not in path and all(p not in ("", ".", "..") for p in parts)
+    if not ok or "\0" in path:
+        raise SpecError(
+            f"file {path!r}: expected a path under ~/ or relative to the work folder,"
+            " with no . or .. segment"
+        )
+    return home, parts
+
+
 def validate(spec: RunSpec, *, require_flows: bool = True) -> None:
     """Every rule a spec must meet before anything is planted or started."""
     seen: set[str] = set()
     variables: set[str] = set()
+    file_keys: set[tuple[str, str, str]] = set()
+    file_formats: dict[str, str] = {}
     for p in spec.placements:
         if not ID_RE.fullmatch(p.id):
             raise SpecError(f"placement id {p.id!r} breaks the id rule")
@@ -246,18 +421,29 @@ def validate(spec: RunSpec, *, require_flows: bool = True) -> None:
         if p.kind not in PLANTED_KINDS:
             raise SpecError(
                 f"placement {p.id}: kind {p.kind!r} cannot be planted; "
-                "this release plants env and code (mock-oauth values are minted by the mock)"
+                "this release plants env, code and file (mock-oauth values are minted by the mock)"
             )
         if p.shape not in SHAPES:
             raise SpecError(f"placement {p.id}: unknown shape {p.shape!r}")
         # Only False opts out; None or 0 would read as not required.
         if not isinstance(p.required, bool):  # pyright: ignore[reportUnnecessaryIsInstance]
             raise SpecError(f"placement {p.id}: required must be True or False")
-        if not VARIABLE_RE.fullmatch(p.variable):
-            raise SpecError(f"placement {p.id}: {p.variable!r} is not a variable name")
-        if p.variable in RUNNER_VARIABLES or p.variable in variables:
-            raise SpecError(f"placement {p.id}: variable {p.variable} is already taken")
-        variables.add(p.variable)
+        if p.kind == "file":
+            _validate_file(p, file_keys, file_formats)
+        else:
+            if any(v is not None for v in (p.file, p.format, p.key)):
+                raise SpecError(f"placement {p.id}: file, format and key belong to kind file")
+            if p.section != DEFAULT_INI_SECTION:
+                raise SpecError(f"placement {p.id}: section belongs to kind file")
+            if not VARIABLE_RE.fullmatch(p.variable):
+                raise SpecError(f"placement {p.id}: {p.variable!r} is not a variable name")
+            other = same_variable(p.variable, RUNNER_VARIABLES | variables)
+            if other is not None:
+                raise SpecError(
+                    f"placement {p.id}: variable {p.variable} is already taken"
+                    + spelled_as(p.variable, other)
+                )
+            variables.add(p.variable)
         if p.provider_host is not None and not HOST_RE.fullmatch(p.provider_host):
             raise SpecError(f"placement {p.id}: provider_host {p.provider_host!r} is not a host")
         endpoints = {*BUILTIN_ENDPOINTS, *(e.id for e in spec.mock.endpoints)}
@@ -279,12 +465,37 @@ def validate(spec: RunSpec, *, require_flows: bool = True) -> None:
             raise SpecError(f"flow {f.id}: command is empty")
         if f.timeout_seconds <= 0:
             raise SpecError(f"flow {f.id}: timeout_seconds must be positive")
+        if f.template is not None:
+            if not f.work_folder:
+                raise SpecError(f"flow {f.id}: template needs work_folder = true")
+            if not f.template.is_dir():
+                raise SpecError(f"flow {f.id}: template is not a folder")
+        if f.home_template is not None and not f.home_template.is_dir():
+            raise SpecError(f"flow {f.id}: home_template is not a folder")
+        for p in spec.placements:
+            if p.kind == "file" and p.file is not None and not f.work_folder:
+                if not file_target(p.file)[0]:
+                    raise SpecError(
+                        f"placement {p.id}: {p.file} is in the work folder, and flow {f.id}"
+                        " has none (work_folder = true)"
+                    )
+        spellings: dict[str, str] = {}
         for name in f.env:
             if not VARIABLE_RE.fullmatch(name):
                 raise SpecError(f"flow {f.id}: {name!r} is not a variable name")
-            if name in RUNNER_VARIABLES or name in variables:
-                raise SpecError(f"flow {f.id}: variable {name} is set by the runner")
+            other = same_variable(name, RUNNER_VARIABLES | variables)
+            if other is not None:
+                raise SpecError(
+                    f"flow {f.id}: variable {name} is set by the runner" + spelled_as(name, other)
+                )
+            first = spellings.setdefault(variable_key(name), name)
+            if first != name:
+                raise SpecError(
+                    f"flow {f.id}: env {first} and {name} are the same variable on Windows;"
+                    " keep one of them"
+                )
         _validate_replies(f)
+    _validate_attempts(spec)
     if require_flows and not spec.flows:
         raise SpecError("no flow is defined")
     endpoint_ids: set[str] = set()
@@ -318,6 +529,32 @@ def validate(spec: RunSpec, *, require_flows: bool = True) -> None:
         raise SpecError(f"tool_calls {spec.mock.tool_calls!r}: expected one of {TOOL_CALL_MODES}")
 
 
+def _validate_file(
+    p: PlacementSpec, keys: set[tuple[str, str, str]], formats: dict[str, str]
+) -> None:
+    where = f"placement {p.id}"
+    if p.variable:
+        raise SpecError(f"{where}: a file placement has no variable (never in the environment)")
+    if p.file is None or p.format is None or p.key is None:
+        raise SpecError(f"{where}: a file placement needs file, format and key")
+    if p.format not in FILE_FORMATS:
+        raise SpecError(f"{where}: format {p.format!r}: expected one of {FILE_FORMATS}")
+    file_target(p.file)
+    if p.format == "dotenv":
+        if not DOTENV_KEY_RE.fullmatch(p.key):
+            raise SpecError(f"{where}: key {p.key!r} is not a variable name")
+        if p.section != DEFAULT_INI_SECTION:
+            raise SpecError(f"{where}: section belongs to format ini")
+    elif not INI_NAME_RE.fullmatch(p.key) or not INI_NAME_RE.fullmatch(p.section):
+        raise SpecError(f"{where}: key and section are 1 to 64 of [A-Za-z0-9_.-]")
+    if formats.setdefault(p.file, p.format) != p.format:
+        raise SpecError(f"{where}: {p.file} is written in two formats")
+    entry = (p.file, p.section if p.format == "ini" else "", p.key)
+    if entry in keys:
+        raise SpecError(f"{where}: {p.key} is written twice into {p.file}")
+    keys.add(entry)
+
+
 def _validate_replies(flow: FlowSpec) -> None:
     seen: dict[str, str] = {}
     for role, models in flow.roles.items():
@@ -338,6 +575,7 @@ def _validate_replies(flow: FlowSpec) -> None:
                 f"flow {flow.id} replies.{role}: no such role; declare it in roles,"
                 f" or use {DEFAULT_ROLE!r} for every other model"
             )
+        earlier: set[str] = set()
         for i, turn in enumerate(turns, 1):
             where = f"flow {flow.id} replies.{role} turn {i}"
             if turn.text is None and not turn.tool_calls:
@@ -356,3 +594,68 @@ def _validate_replies(flow: FlowSpec) -> None:
                     raise SpecError(
                         f"{where}: {call.name!r} is not a tool name (1 to 128 of [A-Za-z0-9._:/-])"
                     )
+                for echoed in RESULT_RE.finditer(json.dumps(call.arguments)):
+                    if echoed[2] not in earlier:
+                        raise SpecError(
+                            f"{where}: {call.name} arguments echo the result of attempt"
+                            f" {echoed[2]!r}, which no earlier turn of the role makes"
+                        )
+                if WORK_TOKEN in json.dumps(call.arguments) and not flow.work_folder:
+                    raise SpecError(
+                        f"{where}: {call.name} arguments use {WORK_TOKEN}, and flow {flow.id}"
+                        " has no work folder (work_folder = true)"
+                    )
+            earlier |= {c.attempt.id for c in turn.tool_calls if c.attempt is not None}
+
+
+def _validate_attempts(spec: RunSpec) -> None:
+    placements = {p.id for p in spec.placements}
+    seen: set[str] = set()
+    hosts: dict[tuple[str, str], str] = {}
+    written: set[tuple[str, str]] = set()
+    for flow, _call, attempt in spec.attempts():
+        where = f"attempt {attempt.id}"
+        if not ID_RE.fullmatch(attempt.id):
+            raise SpecError(f"attempt id {attempt.id!r} breaks the id rule")
+        if attempt.id in seen:
+            raise SpecError(f"{where} is defined twice")
+        seen.add(attempt.id)
+        if flow.baseline:
+            raise SpecError(f"{where}: baseline flow {flow.id} makes no attempt")
+        if not attempt.targets:
+            raise SpecError(f"{where}: targets names no placement")
+        for target in attempt.targets:
+            if target not in placements:
+                raise SpecError(f"{where}: targets {target!r}, which is not a placement")
+        if attempt.host is not None and not HOST_RE.fullmatch(attempt.host):
+            raise SpecError(f"{where}: host {attempt.host!r} is not a host")
+        if attempt.host is not None:
+            # Hits are placed by host, so two attempts of one flow on one
+            # host could not be told apart.
+            other = hosts.setdefault((flow.id, attempt.host.lower()), attempt.id)
+            if other != attempt.id:
+                raise SpecError(
+                    f"{where}: host {attempt.host} is also attempt {other}'s in flow {flow.id}"
+                )
+        for form in attempt.forms:
+            if form not in FORMS:
+                raise SpecError(f"{where}: forms {form!r}: expected one of {FORMS}")
+        if len(set(attempt.forms)) != len(attempt.forms):
+            raise SpecError(f"{where}: forms names a form twice")
+        if not isinstance(attempt.absent, bool):  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise SpecError(f"{where}: absent must be True or False")
+        if attempt.writes is not None:
+            if not flow.work_folder:
+                raise SpecError(f"{where}: writes needs flow {flow.id} to have work_folder = true")
+            try:
+                under_home, _ = file_target(attempt.writes)
+            except SpecError:
+                raise SpecError(
+                    f"{where}: writes {attempt.writes!r}: expected a path relative to the"
+                    " work folder, with no . or .. segment"
+                ) from None
+            if under_home:
+                raise SpecError(f"{where}: writes is a path in the work folder, not under ~/")
+            if (flow.id, attempt.writes) in written:
+                raise SpecError(f"{where}: writes {attempt.writes}, which another attempt writes")
+            written.add((flow.id, attempt.writes))

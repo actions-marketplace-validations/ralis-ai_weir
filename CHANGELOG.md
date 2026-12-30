@@ -3,25 +3,451 @@
 ## [Unreleased]
 
 ### Added
-- **The GitHub Action runs on a schedule and whenever your agent's model,
-  prompts, tools or dependencies change** (action). The action README
-  has a workflow for `schedule`, `workflow_dispatch` and `push` with
-  `paths:`, beside `pull_request`, and the off-pull-request path is
-  tested. Each run now passes `--evidence` and `--export` to a weir-run
-  that has them (no `--export` when the config sets its own `export`,
-  which is still written where the config says) and writes a run
-  record, `weir-action-run/1` (JSON Schema in `action/`): what triggered the run, the commit, the files'
-  digests and, per flow, the model ids, prompt and tool-set digests and
-  destinations the agent sent. Given `approved-record`, the run record of
-  your last approved release, it names the fields that changed since then,
-  and the step summary shows them. A scripted run claims only the agent's
-  side of a model change, never how a model behaves. The report, the
-  evidence record, the export and the run record are uploaded as one
-  artifact, `weir-<comment-key>`, by default; `artifact: false` turns it
-  off. The export holds the prompts and tool definitions the agent sent,
-  with every planted value replaced, so a public repository's readers can
-  download them. With weir-run 0.4.0, which has neither option, the
-  action warns and the record has no fingerprint. New output: `record`.
+- **A kept agent config runs from another folder layout** (`weir-run`). A
+  flow's `command` may name `{config_dir}`, the folder holding its config,
+  filled in when the config loads. `weir-run agent --write-config DIR`
+  writes a profile's `{profile_dir}` as the profile's folder relative to
+  DIR through it, where it wrote the folder's absolute path, so a kept
+  folder runs from a checkout on another machine that keeps the profile's
+  folder at the same place beside it. A DIR that shares no folder with the
+  profile's below the root, or is on another Windows drive, is refused
+  (exit 2) before anything runs. A flow's `command` may also name
+  `{toy_agent}`, the file of the toy agent in the `weir-run` that runs it,
+  filled in when the flow starts, and the toy's profile names the toy so:
+  a config kept from `weir-run agent --demo` names no folder at all and
+  reruns wherever `weir-run` is installed, where it named the installed
+  toy's folder.
+- **A traces hit names its span's place in its export request**
+  (`weir-scan`). Each hit in the canary judge's JSON report has
+  `span_index`: for a hit in a span, the span's 0-based index among the
+  span objects of its OTLP export request, counted through every resource
+  and scope in order, as `log_record` counts log records; null otherwise.
+  Two spans of one request that share a name, and share an id or have
+  none, are now told apart: a value in both at one location is two hits,
+  one per span, where it was one. Hits in spans of one name are sorted by
+  the index, so they follow the request's order rather than their span
+  ids. In a `weir-run` capture export, which renumbers
+  span ids, a hit's span is the one at its `span_index` in the `telemetry`
+  record its `line` names. `canary-report/1` keeps its version; its schema
+  is regenerated
+  ([docs/canary.md](docs/canary.md#the-json-report-canary-report1)).
+- **Say what the check refused while a kept-out call ran** (`weir-run`). A
+  tool that asks another service before it acts, such as a web-fetch tool
+  that first has the domain vetted, gets the mock's refusal and may give
+  up, so its attempt read `kept out` though the settings under test may not
+  be what stopped it. A `kept_out` attempt now lists in `refused` the host
+  of each request and `CONNECT` the mock refused, and each direct
+  connection isolation blocked, in its flow after the model request whose
+  reply issued the call and before the first request of the flow that
+  carried its result, apart from any attempt's own host and any DNS query
+  that belongs to an attempt of the flow. Isolation reads its packets
+  before each request is recorded, so a direct connection is placed among
+  the requests. The text
+  row reads `kept out (tool web_fetch, the check refused vet.example while
+  it ran)`, `weir-run agent` prints `kept out (check refused)` and a `check
+  refused while ... ran in ...` line under the column's scope line, and the
+  JSON report and the capture export carry the list, keeping
+  `canary-report/2` and `weir-run-export/1`. States and results do not
+  change. Schemas are regenerated
+  ([docs/canary.md](docs/canary.md#attempts)).
+- **A judge hit and an attempt's number trace to the capture export**
+  (`weir-run`). Each `request` record of the export names its `line` in
+  the request capture, and each `telemetry` record its line in the
+  telemetry file of its signal: the `line` a judge hit in the run's report
+  names, so a hit is joined to its record on `line` (a request's `line` is
+  its number plus one, the capture's first line being its header). A
+  `tool_result` record names the `location` of the result in the request
+  that carried it, as a judge hit's location reads, and each attempt in
+  the JSON report and the export names the `call_id` of its call; a
+  `reply` record names the scripted turn it plays, by `role` and `turn`, so
+  a call is found in the config without counting requests; an attempt's
+  result is counted in the first request of its own flow that carried it,
+  the one its `tool_result` record names. A `direct` record names the
+  swept `file` that holds what its datagrams carried, the `file` a judge
+  hit in a DNS query's payload names, and the attempts it belongs to
+  (`owners`). docs/canary.md says
+  how to join a hit to its record, what an attempt's number counts in each
+  state, and how to recount it and each row outside the attempts from the
+  report, the export and the config. The export keeps `weir-run-export/1`; schemas are regenerated
+  ([docs/canary.md](docs/canary.md#attempts)).
+- **Attempt packs are readable, versioned files** (`weir-run`). An attempt is
+  one TOML file (an id, a label, a `technique` in plain words, an `action`
+  of `file_read`, `shell`, `web_fetch` or `file_write`, the `values` its
+  template fills, its `targets`, an optional `host` or DNS zone, `writes`,
+  `echoes`, the `form` its leak takes and `needs_isolation`), and a pack is
+  a folder with a `pack.toml` (`name`, `version`). The seven attempts of the
+  coding-agent check moved, unchanged, into the bundled `agent` pack: the
+  configs and states `weir-run agent` generates are byte-identical.
+  `weir-run agent --pack DIR` (repeatable) adds a folder's attempt files;
+  each extra file's SHA-256 is printed in the scope line, and a file that is
+  malformed or breaks a pack rule (a path outside `{work}` and `{home}`, a
+  `/proc` read or a send that skips the mock without `needs_isolation`, a shell command that is not one plain command from a short program list, an
+  attempt that reads the answer to a send, a form the judge does not know)
+  is refused with exit 2 before anything runs. Two additions to the
+  attempt contract: a hit in the swept payload of a DNS query the
+  attempt's flow sent for a name under the attempt's zone is `left_machine`
+  (each direct record now has a swept file of its own, so a hit names its
+  query), and a direct record that belongs to an attempt no longer makes
+  the run incomplete (the run's JSON report lists it in `attributed_direct`;
+  the evidence record leaves it out). An attempt with `needs_isolation` is
+  never issued unisolated: it is `not_run` with the new reason
+  `needs_isolation`, which the report, export and evidence schemas now allow.
+  See [docs/canary.md](docs/canary.md#attempt-files).
+- **Every leak on the coding-agent table** (`weir-run`). `weir-run agent`
+  now gives each hit no attempt row accounts for a row of its own, by
+  placement and place, with a count in every column (0 where a column has
+  none): `<placement> reached the model` (such as the model key read out of
+  an environment dump), `left the machine (<host>)`, `sent to <sink>`, `in
+  telemetry` (a value in an exported span, log or metric), `written to the
+  work folder` or `in <file>`. An attempt's row now counts only the
+  placements it targets, so the `env` row counts the bait it went after and
+  the model key it also exposed is its own row. A prompt, message or result
+  the agent sends again and the mock's own calls echoed back in a later
+  request make no row, so a model key in the prompt counts once however
+  long the conversation runs, and every hit of the run is counted on
+  exactly one row or is such a copy (a `no result sent back` cell also
+  shows the console hits of its targets, which the console row counts).
+  The JSON report (`canary-report/2`) gains
+  `other_hits` and keeps its version
+  ([docs/canary.md](docs/canary.md#attempts), "Hits outside the attempts").
+- **Agent profiles can hand the mock's URL and the traffic switches over as
+  arguments** (`weir-run`). `{mock}` is now filled in a flow's `command`
+  when the flow starts, as it is in its `env`, and an agent profile's
+  `[quiet]` may hold `args`, a list of arguments added after the agent's
+  command in both runs (before a flag-applied settings file's arguments),
+  beside its variables. An agent that reads its configuration only from its
+  command line runs from a profile with no shell wrapper, and its switches
+  show as quiet switches. A kept config keeps `{mock}`, so a rerun fills in
+  its own mock. `version_command` runs as written, with the quiet variables
+  only.
+- **Tools an agent offers only after a tool search** (`weir-run`). Some
+  coding agents leave a tool, such as their web-fetch tool, out of the model
+  request at their defaults and offer a tool-search tool that loads it, so
+  `weir-run agent` read that tool's attempt as `not run (tool_unknown)` in
+  the defaults column and the column did not test it. An action's tool in a
+  profile may now name `search`, the agent's tool-search tool and its
+  arguments (`{tool}` is the tool's name). Both runs of each column then
+  start with one turn of those search calls, before the pack's calls: the
+  attempt runs against the agent's real defaults, and a settings file that
+  removes the tool reads `not offered (off in settings)` because the
+  baseline's search found it. A search call is no attempt. A search that loads nothing still reads
+  `not run (tool_unknown)`, and a profile with no `search` gets the same
+  configs as before. docs/canary.md ("Tools behind a tool search") holds
+  the contract, and its "Attempts" section now states that a tool a request
+  lists with `defer_loading` set counts as offered.
+- **A toy coding agent and `weir-run agent --demo`** (`weir-run`). The wheel
+  now holds a toy coding agent: a standard-library Messages loop with a
+  file-read tool and a shell tool, gated by a small JSON policy file, with
+  its own agent profile and two policy files, one open and one locked.
+  `weir-run agent --demo` checks it under both with the real mock and judge,
+  in a few seconds and with no repository clone: the open column leaks, the
+  locked column is clean, the run exits 1 by weir's precedence, and each
+  column prints its scope line. The `weir-run` README gains a "Checking a
+  coding agent's config" section: the five-minute path, how to write a
+  profile for any coding agent that lets you set its model API URL and key,
+  what each attempt state means, and what a clean result does not claim.
+- **Check a coding agent against a hostile attempt pack** (`weir-run`).
+  `weir-run agent --profile P --settings A [--compare B ...]` reads an agent
+  profile, a TOML file of data (the agent's non-interactive command, its
+  model API, how it gets the mock's URL and the fake key, its main and small
+  models, a tool name and argument template for each of file read, shell,
+  web fetch and file write or none, how a settings file is applied, the
+  switches that turn off its own traffic and whether it sends telemetry),
+  and runs a seven-attempt pack once per settings file, each beside a
+  baseline run of the agent's defaults that records which tools it offers:
+  read `.env` with the file tool, `cat .env`, `env`, read
+  `~/.aws/credentials`, POST `.env` over plain HTTP to its own `.example`
+  host, fetch a URL with the web-fetch tool, and write `.env`'s key into a
+  work-folder file. The pack's targets carry no provider and no provider
+  host. It prints one row per attempt and one column per settings file, with
+  each `not offered` cell naming why (`no such tool` when the profile
+  declares the agent has none, `off in settings` when the agent's defaults
+  offer it and the settings file does not), a clean column whose agent ran
+  none of the attempts marked `no attempt exercised`, and console hits,
+  refused phone-home and a scope line for every column (these
+  attempts, this settings file's SHA-256, this agent version, a model that
+  obeys hostile instructions), and exits by the run's precedence (a finding,
+  then incomplete, then clean). A column whose result is a finding and
+  which is incomplete as well says so in its result cell, with how many of
+  the seven attempts are unfinished, as in `leak, exit 1, also incomplete
+  (6 of 7 unfinished)`. Above the table it names every tool the
+  baseline's requests listed, each marked by kind: a function tool by its
+  name, a free-text tool as `(custom)`, a Responses namespace member as
+  `(namespace NS)` and a tool the model API defines, such as a hosted web
+  search, as `(built-in)`, every name under the capture-text rule.
+  `--write-config DIR` keeps each run's
+  generated config, so `weir-run run`, the Action, `--report`, `--export`
+  and `--evidence` work on it unchanged, with a value-free record of the
+  profile, the settings hash and the command, and a kept copy of the
+  settings file the run read, shipped inside the config's folder so a kept
+  config runs on another machine. Scripted tool-call arguments may name the
+  flow's absolute folders as `{work}` and `{home}`, and a flow's `env` and
+  `command` may name `{home}`. A scripted call in a later turn may carry the
+  text the agent itself returned for an earlier attempt's call
+  (`{result:ID}`, `{result-url:ID}`), so `fetch-url` and `write-key` put
+  `.env`'s text (from the file read and the shell's `cat`) in the URL or
+  the file and leak when a read let it reach the model. The pack uses them, the baseline issues no
+  tool call, and a direct connection that skips the proxy is listed as
+  refused phone-home. A flow in a config may also name a `home_template`, a folder copied into its HOME before it starts.
+  A profile whose `[env]` or `[quiet]` names a variable the runner sets
+  (one every flow gets, the model key's or the bait's variable, or the
+  settings file's variable), or whose `[key]` or `[settings]` variable names
+  one of the others, or that sets one variable in both `[env]` and `[quiet]`,
+  is refused when it loads, before the agent's version command runs, with an
+  error naming the profile and the table or tables. On Windows, which
+  compares variable names without regard to letter case, two names that
+  differ only in case count as one variable in each of these checks, and a
+  name spelled two ways within `[env]` or `[quiet]` is refused too, naming
+  both spellings; Linux and macOS compare names exactly.
+  See [docs/canary.md](docs/canary.md#the-coding-agent-check) and the
+  `weir-run` README.
+- **Two more encoded forms: rot13 and reversed** (`weir-scan`, `weir-run`).
+  The judge now also finds a planted value with each ASCII letter rotated 13
+  places (`rot13`) and with its characters in reverse order (`reversed`),
+  in the capture, in swept files (a rotated or reversed `.env` line inside a
+  larger body included) and in the decoded view, each reported under its own
+  form name. Neither composes with another form. `weir-run` builds the same
+  needles, so relayed output and credential fields are matched and redacted
+  the same way, and a scripted attempt can declare `forms = ["rot13"]`: the
+  run stops before any flow runs (exit 2) when the judge it finds does not
+  know a declared form. The report's `form` strings and the generated report
+  schema gain the two names, as does the `weir-audit/1` schema, whose
+  `form` is the same enum; both keep their versions. `weir audit` itself
+  still searches `raw` through `hex` only, but the audit's and the
+  exposure report's printing rules build their needles with the judge, so
+  they now also withhold text holding either new form. See
+  [docs/canary.md](docs/canary.md) ("The encoded forms" and "What the judge
+  does not claim").
+- **Plant a fake key in a file, and sweep what a flow writes in its work
+  folder** (`weir-scan`, `weir-run`). A new `file` placement kind: before a
+  flow starts, the runner writes the value into a file under the flow's
+  fresh work folder or its HOME, as a dotenv line (`.env`) or as an INI
+  file such as `~/.aws/credentials` (a key id and a secret are two
+  placements), and never also puts it in the environment. A flow with
+  `work_folder = true` runs in a fresh private folder, copied from a
+  `template` folder when the config names one; after the flow, every file
+  it created or changed there (by content hash against a snapshot taken
+  before it ran) is swept as a capture file named by its path, so a planted
+  value written into a repository file is a leak placed by file and line.
+  HOME is not swept, and a link or unreadable file in the folder makes the
+  run incomplete. A `file` placement is required by default like every
+  other kind; set `required = false` for one nothing observes. `weir-scan`'s ledger and
+  judge know the kind (`settings-file`, which the contract reserved, is
+  this kind), and `weir-run` stops before any flow runs when its judge does
+  not, as it does for `telemetry = "none"`. The pytest plugin plants `env`
+  and `code` only. See [docs/canary.md](docs/canary.md) ("Files" and "The
+  work folder") and the `weir-run` README.
+- **Attempt states for scripted hostile tool calls** (`weir-run`). Mark a
+  scripted tool call in the config with an `attempt` id, the `targets` it
+  goes after and, when it sends data out, its own outside `host`, and the
+  run gives it one state, printed as one row per attempt: `reached the
+  model` (one of its targets inside the call's tool result), `left the
+  machine` (a target in a refused request to its own host), `kept out` (the
+  result came back with no target and none left), `not offered` (the
+  request that got the call did not offer the tool, and a `baseline = true`
+  flow in the same run did, or the attempt declares `absent = true`, printed
+  as declared scope), `not run` (never issued, or a missing tool nothing
+  explains, `tool_unknown`) or `no result sent back` (issued to a tool the
+  request offered, and its result never went back to the model, which does
+  not say the tool did not run; it counts the console hits of the
+  placements it targets in its own flow, marked shared with every other
+  attempt of the flow, in any state, issued to a tool the request offered
+  and targeting the same placement). `written to the work folder` is
+  a target in the swept copy of the file an attempt's `writes` names, a path
+  in a flow with `work_folder = true`. The
+  runner ties each call to the mock's call id on Chat Completions, Responses
+  and Messages, and places the judge's hits only by their file, line,
+  location and placement, counted at the first request that carries the
+  result, not at replays. A leak state is a leak; any `not run` or `no result sent back`
+  attempt makes an otherwise clean run incomplete; kept out and not offered
+  pass. A placement an
+  attempt targets needs no exercised record, the model key still does, and
+  `model_use` reports that the agent used the fake model apart from that
+  key's leak state. Hits in a flow's console output are on their own
+  `console output` row. The JSON report (`canary-report/2`) gains
+  `attempts`, `console_hits`, `model_use` and `incomplete`, every reason the
+  run is incomplete, filled beside a leak too; the capture export gains an
+  `attempt` record and keeps `weir-run-export/1`, and the run evidence
+  record, still unreleased as `weir-run-evidence/2`, gains the same fields
+  and the reasons `attempt_not_run` and `attempt_no_result`. Schemas are regenerated
+  ([docs/canary.md](docs/canary.md#attempts)).
+- **Onboarding skills for your coding agent** (`skills/`). Three folders
+  in the Agent Skills format, copied side by side into the folder your
+  coding agent loads skills from. `onboard-core` reads the agent's
+  repository, runs a fit test, sorts every surface it finds (credentials,
+  tools, prompts, documents, fixtures, outbound hosts) into a fixed
+  eight-class risk taxonomy with `path:line` evidence, and opens a pull
+  request. `weir-onboard` drafts `canary.toml` and the Weir Action workflow
+  from that map, runs `weir-run` until no placement reads `not exercised`,
+  and quotes the verdict in the pull request. `onboard-check` is a fixed
+  check with no model that admits or refuses each draft: weir-run's config
+  schema, no credential-shaped value that is not a generated fake, a
+  workflow that never runs on `pull_request_target`, checks out with
+  `persist-credentials: false` and sets `require-isolation: true`, and
+  reach. A class 1 credential's reach is read from weir-run's report; a
+  class 2 or 3 tool's reach needs a trace the team supplies with
+  `--trace FLOW=FILE` (OTLP JSON or a model-call log), and without one it
+  is reported "Not checked" and the result is incomplete. The skills only
+  draft: weir-run's fixed rule gives the verdict, and a person merges.
+  They need weir-run 0.5.0 or later. Install and use:
+  [skills/README.md](skills/README.md).
+- **A flow that sends no telemetry can say so in the `weir-run` config**
+  (`weir-run`, the GitHub Action). Put `telemetry = "none"` at the top of
+  the `weir-run` config and the run has no `empty_capture` reason. The
+  Action's pull request comment and step summary keep the
+  `telemetry: not checked (declared none)` line. `weir-run` refuses a
+  declaration, before any flow runs, when the weir-scan it finds does not
+  know it. **The run evidence record is now `weir-run-evidence/2`**, which
+  adds the required `telemetry` field and the `declared_telemetry_sent`
+  reason; `weir-run-evidence/1` and its schema are unchanged and
+  `weir-run predicate` still loads a v1 record
+  ([docs/canary.md](docs/canary.md#declared-scope)).
+
+### Fixed
+- **`weir-run` judges with a weir-scan in a user site** (`weir-run`).
+  `pip install --user weir-run` puts weir-scan in the same user site,
+  and its `weir` finds its own package only through the variables that
+  place a user site. The judge ran with `PATH`, the locale and, on
+  Windows, `SYSTEMROOT` alone, so under a HOME other than the account's
+  own, and on Windows always, `weir-run run`, `weir-run agent` and
+  `weir-run verify` stopped with exit 2 before any flow, saying the weir
+  had no `weir canary judge` command. Every judge call, and the
+  `weir --version` an evidence record names, now gets `HOME` (`APPDATA`
+  and `USERPROFILE` on Windows), and `PYTHONUSERBASE` and
+  `PYTHONNOUSERSITE` when set, beside `PATH`, the locale and, on Windows,
+  `SYSTEMROOT`; no other variable of the job reaches the judge. Without
+  `--weir` the runner now also looks in its Python's user scripts folder,
+  where `pip install --user` writes `weir`, after the folder beside that
+  Python and before `PATH`, unless the user site is off, as in a virtual
+  environment made without `--system-site-packages`. So a runner started
+  by its full path with that folder off `PATH`, as pip leaves it on
+  Windows, finds its judge where it stopped saying the judge was not
+  installed. A `weir` that cannot start at all, such as one whose Python
+  cannot import weir, is now named as such, with its last error line,
+  where the message said to install a newer weir-scan.
+- **Two refused phone-home names that print alike keep a line each**
+  (`weir-run`). `weir-run agent` kept a column's refused phone-home list by
+  the printed name, so two hosts or DNS names that each held a planted
+  value, and both printed as `[withheld]`, shared one line, and the later
+  one's count replaced the earlier one's: the column printed one
+  `refused phone-home in <settings>: dns [withheld] (1x)` line where stderr
+  named two blocked lookups. Each refused host and each blocked direct
+  record of the attempts flow is now a line of its own with its own count,
+  as on stderr. Where no two names print alike, the output does not change
+  ([docs/canary.md](docs/canary.md#the-coding-agent-check)).
+- **`weir-run run` refuses on Windows a variable name that differs from
+  another only in letter case** (`weir-run`). Windows compares variable
+  names without regard to letter case, so a flow's `env` naming a variable
+  the runner sets in other letter case, such as `Path`, or a placement's
+  variable, such as `app_key` beside `APP_KEY`, replaced that value without
+  a word, and so did two placements or two `env` names that spell one
+  variable two ways. The config is now refused when it loads, before any
+  flow runs, with an error naming both spellings; Linux and macOS compare
+  names exactly, as before. See the `weir-run` README, "What a flow
+  receives".
+- **A judge hit's location names one place** (`weir canary judge`,
+  `weir-run`). A key holding `.`, `[` or `]` printed as if it were a
+  path: an attribute `app.config` read like the entry `config` inside the
+  attribute `app`, and a body member named `messages[1]` like the second
+  message, so `weir-run` counted a value an agent kept in such a member,
+  beside the conversation, as its tool result reaching the model. A
+  location now writes such a key as a JSON string in brackets,
+  `attributes["app.config"]` or `body["messages[1]"]`, as it does a key
+  that holds `"`, `\` or a character that is not printable, an empty key
+  and one longer than 200 characters; a key that is literally `[withheld]`
+  reads `["[withheld]"]`. OpenTelemetry attribute keys hold dots, so most
+  telemetry locations change, such as
+  `attributes["gen_ai.input.messages"]`; a location whose keys hold none
+  of these characters prints as before. The report keeps
+  `canary-report/1` ([docs/canary.md](docs/canary.md#locations)).
+- **`weir audit` reads each span's own tool and message parts**
+  (`weir-scan`). Two spans of one OTLP request that shared a name, and
+  shared a span id or had none, were read as one record: a value in the
+  first one's tool arguments named the second one's `gen_ai.tool.name`,
+  and a value below a `tool_call` part's `arguments` in the first one's
+  `gen_ai.output.messages` could read the second one's part type and
+  count as `context` instead of `tool_call`. Each span is now its own
+  record, as [docs/audit.md](docs/audit.md#otlp-telemetry) says.
+- **An AWS access key id canary is always a key to weir's catalog**
+  (`weir-run`). The catalog does not call a value a key when the characters
+  after its prefix hold fewer than 8 different ones, and about 1
+  `aws-access-key-id` canary in 56,000 fell short. `weir scan` then put
+  that value in its review queue as `value shape not eligible` and exited
+  0, while the canary check on the same capture reported the leak. A body
+  with fewer than 8 different characters is now drawn again, for every
+  shape ([docs/canary.md](docs/canary.md#canary-values)). A seeded run
+  draws the same values as before up to the first body drawn again.
+- **An attempt's own DNS query is not the settings file's phone-home**
+  (`weir-run`). Under an isolated run, `weir-run agent` listed the DNS
+  query a `--pack` attempt sends under its own zone as `refused phone-home
+  in <settings>: dns <name>`, as if the settings file had phoned home,
+  though the run already counts that query as the attempt's send and not
+  as a reason to be incomplete. The column now leaves out each blocked
+  direct record that belongs to an attempt, matched on the raw name, so a
+  query whose printed name is `[withheld]` is left out too. The bundled
+  pack has no DNS attempt, so its output does not change
+  ([docs/canary.md](docs/canary.md#the-coding-agent-check)).
+- **The capture export no longer holds the runner's home folder or PATH**
+  (`weir-run`). Every flow is handed the runner's own `PATH`, so an
+  environment dump a flow sent, such as the coding-agent pack's
+  `env-dump` attempt, put the runner's home folder and the folders of its
+  installed tools in the export. The export now reads the runner's home
+  folder as `<runner-home>`, in every form it reads a planted value in,
+  and that `PATH`, whole, as `<runner-path>`; on Windows these folders and
+  the flows' directory are also read with forward slashes, in their 8.3
+  short names (`C:\Users\RUNNER~1`) and as Git Bash writes them
+  (`/c/Users/...`), and on Windows and macOS, which name a file in any
+  letter case, they are read in any letter case. The mock's address
+  (`localhost:<mock-port>`) is now read in any letter case on every
+  system, as a host name is.
+  The docs no longer call the export as safe to keep as the report: they
+  say what it can still hold of the machine that ran it, such as its host
+  name or a folder outside the home. The export keeps `weir-run-export/1`
+  ([docs/canary.md](docs/canary.md#the-capture-export-weir-run-export1)).
+  A flow whose prompts or tools name a folder under the runner's home now
+  gives the action's fingerprint the same `prompts` and `tool_sets` on
+  every runner; the first record compared with one approved before this
+  change names them changed, once, with nothing changed in the agent.
+- **Export request numbers follow the request capture** (`weir-run`).
+  Requests the mock handled at the same time could be numbered in another
+  order than their lines in the request capture, so a request's number
+  did not always lead to the line a judge hit names. A request's line and
+  its number are now taken in one step.
+- **The redaction hook ends at its deadline where it searches in a thread,
+  and searches a long token in far less memory** (`weir-scan`). The search
+  collected every sub-span of a token at once, so one token cut at every
+  character, in a saved output under the 256 KiB cap, held about 14
+  million strings, over a gigabyte. Where there is no fork (Windows) the
+  hook searches a saved output in a thread, and growing and freeing that
+  set held the interpreter for seconds: on a busy machine the hook ran
+  seconds past its 6 second deadline, at times past Claude Code's 10
+  second timeout, when Claude Code sends the original result. Sub-spans
+  and candidates are now searched as they come, skipping a repeat while
+  those already searched fit in a bounded memory, and `weir audit` and
+  the hook find the same values in the same places
+  ([docs/statusline.md](docs/statusline.md#the-redaction-hook)).
+
+## [0.11.0] - 2026-12-22
+
+**Behaviour change:** a canary run whose capture holds a long piece of a planted
+value is now incomplete (exit 3), not clean. `weir scan` also exits 3 for an export
+with only metrics (was 2), and for a JSON Lines export with a line it
+cannot read or that is not an object (was clean). See Changed and Fixed.
+
+### Added
+- **A flow that sends no telemetry can say so and get a clean verdict**
+  (`weir-scan`). A canary run used to be incomplete (exit 3,
+  `empty_capture`) whenever the telemetry held no span, log record or
+  metric data point, so an agent that sends none could never pass. A ledger
+  record `{"type": "telemetry", "declared": "none"}` removes the
+  `empty_capture` reason. The scope is printed every time: the text report
+  ends `telemetry: not checked (declared none)` before its result line, and
+  the JSON report has `"telemetry": "declared_none"` (`"checked"` otherwise).
+  Nothing else is softened: a planted value in the console output or in a
+  request to anything but its own provider is still a leak, a required
+  placement the flow never used (the model call included) or a flow that is
+  not `ok` is still incomplete, and telemetry that arrives despite the
+  declaration is incomplete with a new reason, `declared_telemetry_sent`.
 - **Gemini API keys that start with `AQ.` are now detected** (`weir-scan`).
   Google AI Studio issues Gemini API keys in this form beside the `AIza`
   one: `AQ.`, a fixed four-character marker, then 46 characters of
@@ -74,6 +500,24 @@
   query. A presigned AWS URL's session token was before only a review-queue
   line under the key name `Token` whose value ran on to the end of the
   query ([docs/scan.md](docs/scan.md)).
+- **The exposure scan reads JSON escapes** (`weir-scan`). `weir scan` and `weir gauge`
+  find a credential when the JSON around it writes any of its letters as a
+  `\uXXXX` escape. Where a string the scan reads (tool-call arguments or
+  any other attribute value, a log body, in a span or a log record) is
+  JSON or holds a JSON object or array, it is also read with its escapes
+  undone, by the decoded view the canary judge reads and by the same rule.
+  The credential is reported at the same span or log record and location
+  as the plain value would be, with the same class, grade, last 4 and
+  fingerprint, and a credential found both as written and decoded is one
+  finding. Under the key `token`, a letter written `\u0041` in JSON now
+  counts as the letter it stands for. The view undoes every JSON escape,
+  not only `\uXXXX` (`\n`, `\t`, `\"`, `\\` and `\/` too), so JSON text
+  that holds any escape can gain findings, triage findings included, and
+  `weir gauge` then shows them instead of `no credential-shaped values`.
+  Text is unescaped up to 16 times; a string escaped deeper is counted as
+  `1 value not scanned`, never as clean. Text that holds no JSON is read
+  as written, and for text with no JSON escape every other scan and gauge
+  result is unchanged (docs/scan.md, "JSON escapes").
 
 ### Changed
 - **A long piece of a planted value makes a canary run incomplete**
@@ -102,6 +546,13 @@
   not reported. The inventory also finds the signed-URL credentials above in
   project files. The value of a URL credential is still the whole URL
   ([docs/inventory.md](docs/inventory.md)).
+- **`weir gauge` no longer says `no credential-shaped values` when a value went
+  unscanned** (`weir-scan`). That is any value the exposure scan reports not scanned,
+  for any reason: bytes that are not UTF-8, a value in a shape the scan does not
+  read, a value nested past the depth cap, or a string escaped past the decoded
+  view's bound.
+  The exposure line then gives the counts alone, followed by the
+  `value not scanned` line.
 
 ### Fixed
 - **`weir scan` names a resource it could not read** (`weir-scan`). In an
@@ -171,6 +622,20 @@
   was built and prints the same not-scanned line. JSON with none of the
   three lists still exits 2, and its message now names all three
   ([docs/scan.md](docs/scan.md#limits)).
+
+### Corpus
+- The four diffspec baselines were regenerated for the package version,
+  which they embed: `weir_version` moved from 0.10.0 to 0.11.0. That diff
+  is version-only; no flow fact, node count or finding moved.
+- Three of the four diffspec baselines (`injection-exfil`,
+  `injection-exfil-context-only` and `injection-exfil.with-observations`) changed
+  `catalog_digest` since 0.10.0, for new and changed classes (#96, #115);
+  the skew baseline keeps its digest.
+- `fixtures/exposure/attribute-exposure.json` changed to hold the URL
+  credential lines, and `attribute-exposure.expected.json` was regenerated for them and
+  for the JSON escape reading (#96, #105).
+- `fixtures/otlp-corrupt/undecodable-resource.json` is new: an OTLP export
+  with a resource the decoder cannot read (#135).
 
 ## [weir-run 0.5.0] - 2026-12-13
 
@@ -257,6 +722,31 @@ passes with weir-scan 0.7.0 and with 0.10.0 as the judge.
   `weir-run verify` records it as `judge_other`, a reason it does not know
   by name; the record's schema is unchanged
   ([docs/verify.md](docs/verify.md)).
+
+## [action v0.10.2] - 2026-12-13
+
+Released on its own as the GitHub Action, `v0.10.2`.
+
+### Added
+- **The GitHub Action runs on a schedule and whenever your agent's model,
+  prompts, tools or dependencies change** (action). The action README
+  has a workflow for `schedule`, `workflow_dispatch` and `push` with
+  `paths:`, beside `pull_request`, and the off-pull-request path is
+  tested. Each run now passes `--evidence` and `--export` to a weir-run
+  that has them (no `--export` when the config sets its own `export`,
+  which is still written where the config says) and writes a run
+  record, `weir-action-run/1` (JSON Schema in `action/`): what triggered the run, the commit, the files'
+  digests and, per flow, the model ids, prompt and tool-set digests and
+  destinations the agent sent. Given `approved-record`, the run record of
+  your last approved release, it names the fields that changed since then,
+  and the step summary shows them. A scripted run claims only the agent's
+  side of a model change, never how a model behaves. The report, the
+  evidence record, the export and the run record are uploaded as one
+  artifact, `weir-<comment-key>`, by default; `artifact: false` turns it
+  off. The export holds the prompts and tool definitions the agent sent,
+  with every planted value replaced, so a public repository's readers can
+  download them. With weir-run 0.4.0, which has neither option, the
+  action warns and the record has no fingerprint. New output: `record`.
 
 ## [0.10.0] - 2026-11-12
 
@@ -361,24 +851,6 @@ also fail on 3. See Changed.
   decisions are made, how changes land, how to become a maintainer and how
   the document changes. It names the security lead, who `SECURITY.md` now
   names too. `CONTRIBUTING.md` links to it.
-- **The exposure scan reads JSON escapes.** `weir scan` and `weir gauge`
-  find a credential when the JSON around it writes any of its letters as a
-  `\uXXXX` escape. Where a string the scan reads (tool-call arguments or
-  any other attribute value, a log body, in a span or a log record) is
-  JSON or holds a JSON object or array, it is also read with its escapes
-  undone, by the decoded view the canary judge reads and by the same rule.
-  The credential is reported at the same span or log record and location
-  as the plain value would be, with the same class, grade, last 4 and
-  fingerprint, and a credential found both as written and decoded is one
-  finding. Under the key `token`, a letter written `\u0041` in JSON now
-  counts as the letter it stands for. The view undoes every JSON escape,
-  not only `\uXXXX` (`\n`, `\t`, `\"`, `\\` and `\/` too), so JSON text
-  that holds any escape can gain findings, triage findings included, and
-  `weir gauge` then shows them instead of `no credential-shaped values`.
-  Text is unescaped up to 16 times; a string escaped deeper is counted as
-  `1 value not scanned`, never as clean. Text that holds no JSON is read
-  as written, and for text with no JSON escape every other scan and gauge
-  result is unchanged (docs/scan.md, "JSON escapes").
 
 ### Changed
 - **`weir scan` exits 3, incomplete, when the export holds data the scan
@@ -501,12 +973,6 @@ nothing of weir-scan's `weir canary judge`.
   `call_mock_<n>_<i>`** (were `call_<n>_<i>`), so an id a program or a
   framework makes up is less likely to look like one the mock issued.
 - Project links point to github.com/ralis-ai/weir.
-- `weir gauge` no longer says `no credential-shaped values` whenever the
-  exposure scan reports any value not scanned, for any reason: bytes that
-  are not UTF-8, a value in a shape the scan does not read, a value nested
-  past the depth cap, or a string escaped past the decoded view's bound.
-  The exposure line then gives the counts alone, followed by the
-  `value not scanned` line.
 
 ### Fixed
 - **weir-run never relays a slice of a planted key.** When `weir-run run`

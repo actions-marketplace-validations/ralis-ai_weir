@@ -24,7 +24,8 @@ from typing import NoReturn
 
 import click
 
-from weir_run import config, evidence, verify
+from weir_run import agent as agent_check
+from weir_run import config, evidence, toy_agent, verify
 from weir_run import judge as judge_cli
 from weir_run.check import run_spec
 from weir_run.ledger import LedgerError
@@ -68,7 +69,10 @@ def main() -> None:
 @click.option(
     "--weir",
     "weir_path",
-    help="The weir executable to judge with. Default: the one beside this Python, else PATH.",
+    help=(
+        "The weir executable to judge with. Default: the one beside this Python,"
+        " else in its user scripts folder, else PATH."
+    ),
 )
 @click.option(
     "--require-isolation",
@@ -79,7 +83,7 @@ def main() -> None:
     "--evidence",
     "evidence_path",
     type=click.Path(path_type=Path, dir_okay=False),
-    help="Also write the evidence record (weir-run-evidence/1) here, for signing.",
+    help="Also write the evidence record (weir-run-evidence/2) here, for signing.",
 )
 @click.option(
     "--image-digest",
@@ -112,7 +116,12 @@ def run_command(
         if target is not None and target.is_dir():
             raise SpecError(f"export {target}: is a directory")
         command = judge_cli.resolve(weir_path)
-        judge_cli.check_available(command)
+        judge_cli.check_available(
+            command,
+            declares_no_telemetry=spec.declares_no_telemetry,
+            plants_files=any(p.kind == "file" for p in spec.placements),
+            forms=spec.declared_forms(),
+        )
         record = None
         if evidence_path is not None:
             record = _run_record(evidence_path, command, config_path, image_digest)
@@ -143,7 +152,7 @@ def _run_record(
 ) -> Callable[[str, int], None]:
     """What writes a run's evidence record from its JSON report."""
     tools = [{"name": "weir-run", "version": importlib.metadata.version("weir-run")}]
-    found = verify.tool_version([*judge, "--version"])
+    found = verify.tool_version([*judge, "--version"], judge_cli.environment())
     tools += [{"name": "weir-scan", "version": found}] if found else []
     config_sha256 = hashlib.sha256(config_path.read_bytes()).hexdigest()
 
@@ -182,6 +191,108 @@ def _guarded(work: Callable[[], int]) -> NoReturn:
     sys.exit(code)
 
 
+@main.command("agent")
+@click.option(
+    "--demo",
+    is_flag=True,
+    help="Check the toy agent that ships with weir-run under an open and a locked policy.",
+)
+@click.option(
+    "--profile",
+    "profile_path",
+    type=click.Path(path_type=Path, dir_okay=False),
+    help="The agent's profile (TOML): its command, model API, key, tools and settings.",
+)
+@click.option(
+    "--settings",
+    "settings_path",
+    type=click.Path(path_type=Path, dir_okay=False),
+    help="The settings file to check the agent under.",
+)
+@click.option(
+    "--compare",
+    "compare",
+    multiple=True,
+    type=click.Path(path_type=Path, dir_okay=False),
+    help="Another settings file to check the same way; repeat it for more.",
+)
+@click.option(
+    "--pack",
+    "pack_folders",
+    multiple=True,
+    type=click.Path(path_type=Path, file_okay=False),
+    help="A folder of attempt files (*.toml) to try as well; repeat it for more.",
+)
+@click.option(
+    "--write-config",
+    "write_config",
+    type=click.Path(path_type=Path, file_okay=False),
+    help="Keep each run's generated weir-run config (and its record) in this folder.",
+)
+@click.option(
+    "--seed", type=int, help="Draw canary values from a seeded stream, for local use only."
+)
+@click.option(
+    "--weir",
+    "weir_path",
+    help=(
+        "The weir executable to judge with. Default: the one beside this Python,"
+        " else in its user scripts folder, else PATH."
+    ),
+)
+@click.option(
+    "--require-isolation",
+    is_flag=True,
+    help="Make a run whose flows could not be isolated from the network incomplete (exit 3).",
+)
+def agent_command(
+    demo: bool,
+    profile_path: Path | None,
+    settings_path: Path | None,
+    compare: tuple[Path, ...],
+    pack_folders: tuple[Path, ...],
+    write_config: Path | None,
+    seed: int | None,
+    weir_path: str | None,
+    require_isolation: bool,
+) -> None:
+    """Try the attempt pack against a coding agent under each settings file.
+
+    One isolated run per settings file, each beside a baseline run of the
+    agent's defaults. Prints one row per attempt and one column per settings
+    file. Exit 0 clean, 1 a finding, 3 incomplete, 2 a usage or run error.
+
+    --demo runs the toy agent that ships with weir-run under an open and a
+    locked policy, with no profile or settings file of your own."""
+    if demo:
+        if profile_path is not None or settings_path is not None or compare:
+            raise click.UsageError("--demo takes no --profile, --settings or --compare")
+        profile_path, settings_path, compare = (
+            toy_agent.PROFILE,
+            toy_agent.OPEN,
+            (toy_agent.LOCKED,),
+        )
+    elif profile_path is None or settings_path is None:
+        raise click.UsageError("give --profile and --settings, or --demo")
+    profile_file, first = profile_path, settings_path
+
+    def work() -> int:
+        command = judge_cli.resolve(weir_path)
+        return agent_check.run_agent(
+            profile_file,
+            [first, *compare],
+            command,
+            out=sys.stdout,
+            err=sys.stderr,
+            write_config=write_config,
+            seed=seed,
+            require_isolation=require_isolation,
+            pack_folders=pack_folders,
+        )
+
+    _guarded(work)
+
+
 @main.command("verify")
 @click.option(
     "--target",
@@ -206,7 +317,10 @@ def _guarded(work: Callable[[], int]) -> NoReturn:
 @click.option(
     "--weir",
     "weir_path",
-    help="The weir executable to judge with. Default: the one beside this Python, else PATH.",
+    help=(
+        "The weir executable to judge with. Default: the one beside this Python,"
+        " else in its user scripts folder, else PATH."
+    ),
 )
 def verify_command(
     target: str,
@@ -253,8 +367,8 @@ def verify_command(
 def predicate_command(evidence_path: Path, url: str | None) -> None:
     """Print the in-toto test-result predicate for an evidence record
     (weir-verify-evidence/2, or /1 as weir-run 0.3.0 wrote it, or
-    weir-run-evidence/1): PASSED for clean, FAILED for a finding or
-    incomplete. A record that breaks its
+    weir-run-evidence/2, or /1 as weir-run 0.5.0 wrote it): PASSED for
+    clean, FAILED for a finding or incomplete. A record that breaks its
     schema, or whose verdict its fields do not support, is refused (exit 2)."""
     try:
         doc = evidence.predicate(evidence_path.read_bytes(), url)

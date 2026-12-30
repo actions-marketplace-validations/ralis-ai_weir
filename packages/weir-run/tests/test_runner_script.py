@@ -125,7 +125,7 @@ def _digest(api: ModelApi) -> str:
 
 
 def test_an_unscripted_flow_gets_the_default_script_byte_for_byte() -> None:
-    api = ModelApi("Done.", "each-offered-tool-once")
+    api = ModelApi("Done.", "each-offered-tool-once", isolated=True)
     api.start_flow(_flow("plain", {}), "http://127.0.0.1:1")
     assert _digest(api) == DEFAULT_SCRIPT_DIGEST
 
@@ -264,7 +264,7 @@ def rig(tmp_path: Path) -> Generator[Rig]:
     source = ByteSource()
     ledger = Ledger(tmp_path / "ledger.jsonl", source)
     spec = MockSpec(endpoints=(EndpointSpec("lookup-api", tool="lookup"),))
-    mock = Mock(spec, ledger, Capture(tmp_path / "capture"), source)
+    mock = Mock(spec, ledger, Capture(tmp_path / "capture"), source, isolated=True)
     mock.start()
     try:
         yield Rig(mock)
@@ -395,7 +395,7 @@ def test_a_scripted_tool_call_is_in_the_tool_ledger(rig: Rig, api: str) -> None:
     # The same execution with no call left to answer is unmediated.
     rig.post("/ep/lookup-api/run", {})
     rig.post("/ep/lookup-api/run", {})
-    rig.mock.tools.results([(json.loads(ids[0]), frozenset())])
+    rig.mock.tools.results([(json.loads(ids[0]), frozenset(), "body.messages[1]")])
     rig.post("/ep/lookup-api/run", {})
     found = [(u.tool, u.reason) for u, _ in rig.mock.tools.unmediated()]
     assert found == [("lookup", "not_issued")]

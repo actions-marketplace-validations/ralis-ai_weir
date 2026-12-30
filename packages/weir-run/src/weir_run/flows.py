@@ -13,14 +13,26 @@ import os
 import signal
 import subprocess
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from weir_run import toy_agent
 from weir_run.isolation import Jail
-from weir_run.spec import MOCK_TOKEN, FlowSpec
+from weir_run.spec import HOME_TOKEN, MOCK_TOKEN, FlowSpec
 
 PYTHON_TOKEN = "{python}"
+# The toy coding agent that ships with weir-run, by its file. It needs only
+# the standard library, so it runs under the runner's Python even where a
+# fresh interpreter cannot import weir_run: a user-site install is found
+# through HOME, and a flow has a HOME of its own.
+TOY_AGENT_TOKEN = "{toy_agent}"
+MOCK_VARIABLE = "CANARY_MOCK_URL"
+
+
+def runner_path() -> str:
+    """The PATH every flow inherits: the runner's own."""
+    return os.environ.get("PATH", os.defpath)
 
 
 def flow_environment(
@@ -32,14 +44,14 @@ def flow_environment(
 ) -> dict[str, str]:
     """The whole environment of a flow: variable name -> value."""
     env = {
-        "PATH": os.environ.get("PATH", os.defpath),
+        "PATH": runner_path(),
         "HOME": str(home),
         "TMPDIR": str(tmp),
         "TEMP": str(tmp),
         "TMP": str(tmp),
         "LANG": "C.UTF-8",
         "PYTHONUTF8": "1",
-        "CANARY_MOCK_URL": mock_url,
+        MOCK_VARIABLE: mock_url,
         "OPENAI_BASE_URL": f"{mock_url}/v1",
         "OPENAI_API_BASE": f"{mock_url}/v1",
         # Clients that read OPENAI_HOST append /v1/chat/completions themselves.
@@ -66,12 +78,27 @@ def flow_environment(
             if name in os.environ:
                 env[name] = os.environ[name]
     env.update(planted)
-    env.update({k: v.replace(MOCK_TOKEN, mock_url) for k, v in extra.items()})
+    env.update(
+        {
+            k: v.replace(MOCK_TOKEN, mock_url).replace(HOME_TOKEN, str(home))
+            for k, v in extra.items()
+        }
+    )
     return env
 
 
-def command_line(flow: FlowSpec, python: str) -> list[str]:
-    return [python if part == PYTHON_TOKEN else part for part in flow.command]
+def command_line(command: Sequence[str], python: str, home: str, mock: str) -> list[str]:
+    """A flow's command with `{python}` and `{toy_agent}` (each a whole
+    part), `{home}` and `{mock}` filled in. They are filled when the flow
+    starts, never when its config is written: the mock's port changes every
+    run, and a kept config names a file it ships in `home_template`, or the
+    toy agent of whichever weir-run runs it, without a machine's absolute
+    path."""
+    whole = {PYTHON_TOKEN: python, TOY_AGENT_TOKEN: str(toy_agent.PROGRAM)}
+    return [
+        whole[part] if part in whole else part.replace(HOME_TOKEN, home).replace(MOCK_TOKEN, mock)
+        for part in command
+    ]
 
 
 def run(
@@ -81,16 +108,23 @@ def run(
     stderr: Path,
     python: str,
     jail: Jail | None = None,
+    cwd: Path | None = None,
 ) -> str:
-    """Run a flow to completion, inside jail when there is one; return its
-    ledger status."""
+    """Run a flow to completion, inside jail when there is one, in cwd (its
+    configured folder when none is given); return its ledger status."""
     if flow.skip is not None:
         return "skipped"
-    command = command_line(flow, python)
+    # The command names the HOME and the mock its own variables name.
+    command = command_line(flow.command, python, env.get("HOME", ""), env.get(MOCK_VARIABLE, ""))
     with stdout.open("wb") as out, stderr.open("wb") as err:
         # Its own process group, so a timeout or the end of the flow can
         # stop everything it started.
-        options: dict[str, Any] = {"cwd": flow.cwd, "env": dict(env), "stdout": out, "stderr": err}
+        options: dict[str, Any] = {
+            "cwd": flow.cwd if cwd is None else cwd,
+            "env": dict(env),
+            "stdout": out,
+            "stderr": err,
+        }
         if sys.platform == "win32":
             options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
         else:

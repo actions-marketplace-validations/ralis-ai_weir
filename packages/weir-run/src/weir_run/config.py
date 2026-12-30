@@ -13,6 +13,9 @@ from pathlib import Path
 from typing import cast
 
 from weir_run.spec import (
+    CONFIG_DIR_TOKEN,
+    DEFAULT_INI_SECTION,
+    AttemptSpec,
     CredentialField,
     EndpointSpec,
     FlowSpec,
@@ -25,59 +28,57 @@ from weir_run.spec import (
     default_variable,
     validate,
 )
+from weir_run.tomlio import bool_ as _bool
+from weir_run.tomlio import keys as _keys
+from weir_run.tomlio import opt_str as _opt_str
+from weir_run.tomlio import str_ as _str
+from weir_run.tomlio import str_list as _str_list
+from weir_run.tomlio import table as _table
+from weir_run.tomlio import tables as _tables
 
-_TOP = {"mock", "placement", "flow", "export"}
+_TOP = {"mock", "placement", "flow", "export", "telemetry"}
 _MOCK = {"oauth", "model_reply", "tool_calls", "credential_fields", "endpoint"}
 _ENDPOINT = {"id", "credential_fields", "status", "reply", "content_type", "capture", "tool"}
-_PLACEMENT = {"id", "kind", "variable", "shape", "required", "provider", "provider_host"}
-_FLOW = {"id", "command", "cwd", "timeout_seconds", "env", "skip", "roles", "replies"}
+_PLACEMENT = {
+    "id",
+    "kind",
+    "variable",
+    "shape",
+    "required",
+    "provider",
+    "provider_host",
+    "file",
+    "format",
+    "key",
+    "section",
+}
+_FLOW = {
+    "id",
+    "command",
+    "cwd",
+    "timeout_seconds",
+    "env",
+    "skip",
+    "baseline",
+    "roles",
+    "replies",
+    "work_folder",
+    "template",
+    "home_template",
+}
 _TURN = {"text", "tool_calls", "finish"}
-_CALL = {"name", "arguments"}
-
-
-def _table(value: object, where: str) -> dict[str, object]:
-    if not isinstance(value, dict):
-        raise SpecError(f"{where}: expected a table")
-    return cast(dict[str, object], value)
-
-
-def _tables(value: object, where: str) -> list[dict[str, object]]:
-    if not isinstance(value, list):
-        raise SpecError(f"{where}: expected an array of tables ([[{where}]])")
-    return [_table(v, where) for v in cast(list[object], value)]
-
-
-def _keys(table: Mapping[str, object], allowed: set[str], where: str) -> None:
-    unknown = sorted(set(table) - allowed)
-    if unknown:
-        raise SpecError(f"{where}: unknown key {unknown[0]!r}")
-
-
-def _str(table: Mapping[str, object], key: str, where: str, default: str | None = None) -> str:
-    value = table.get(key, default)
-    if not isinstance(value, str):
-        raise SpecError(f"{where}: {key} must be a string")
-    return value
-
-
-def _opt_str(table: Mapping[str, object], key: str, where: str) -> str | None:
-    return None if key not in table else _str(table, key, where)
-
-
-def _bool(table: Mapping[str, object], key: str, where: str, default: bool) -> bool:
-    value = table.get(key, default)
-    if not isinstance(value, bool):
-        raise SpecError(f"{where}: {key} must be true or false")
-    return value
-
-
-def _str_list(table: Mapping[str, object], key: str, where: str) -> list[str]:
-    value = table.get(key, [])
-    if not isinstance(value, list) or not all(
-        isinstance(v, str) for v in cast(list[object], value)
-    ):
-        raise SpecError(f"{where}: {key} must be an array of strings")
-    return cast(list[str], value)
+_CALL = {
+    "name",
+    "arguments",
+    "attempt",
+    "targets",
+    "host",
+    "absent",
+    "writes",
+    "forms",
+    "needs_isolation",
+}
+_ATTEMPT_KEYS = ("targets", "host", "absent", "writes", "forms", "needs_isolation")
 
 
 def _fields(table: Mapping[str, object], key: str, where: str) -> tuple[CredentialField, ...]:
@@ -121,7 +122,11 @@ def _placement(t: dict[str, object]) -> PlacementSpec:
     pid = _str(t, "id", where)
     kind = _str(t, "kind", where)
     variable = _opt_str(t, "variable", where)
-    if variable is None:
+    is_file = kind == "file"
+    if is_file:
+        # Never in the environment, so there is no variable to name.
+        variable = variable if variable is not None else ""
+    elif variable is None:
         if kind == "env" and not pid.startswith("env."):
             raise SpecError(
                 f"{where}: an env placement whose id does not start with env. names its variable"
@@ -135,6 +140,29 @@ def _placement(t: dict[str, object]) -> PlacementSpec:
         required=_bool(t, "required", where, True),
         provider_host=_opt_str(t, "provider_host", where),
         provider=_opt_str(t, "provider", where),
+        file=_opt_str(t, "file", where),
+        format=_opt_str(t, "format", where),
+        key=_opt_str(t, "key", where),
+        section=_str(t, "section", where, DEFAULT_INI_SECTION),
+    )
+
+
+def _attempt(c: dict[str, object], where: str) -> AttemptSpec | None:
+    """The attempt a scripted call is marked as, if it has an `attempt` id."""
+    if "attempt" not in c:
+        stray = next((k for k in _ATTEMPT_KEYS if k in c), None)
+        if stray is not None:
+            raise SpecError(f"{where}: {stray} belongs to an attempt; give the call an attempt id")
+        return None
+    where = f"{where} attempt {c['attempt']}"
+    return AttemptSpec(
+        id=_str(c, "attempt", where),
+        targets=tuple(_str_list(c, "targets", where)),
+        host=_opt_str(c, "host", where),
+        absent=_bool(c, "absent", where, False),
+        writes=_opt_str(c, "writes", where),
+        forms=tuple(_str_list(c, "forms", where)),
+        needs_isolation=_bool(c, "needs_isolation", where, False),
     )
 
 
@@ -144,7 +172,8 @@ def _turn(t: dict[str, object], where: str) -> ScriptedTurn:
     for c in _tables(t.get("tool_calls", []), f"{where} tool_calls"):
         _keys(c, _CALL, f"{where} tool_calls")
         arguments = _table(c.get("arguments", {}), f"{where} tool_calls arguments")
-        calls.append(ScriptedCall(_str(c, "name", f"{where} tool_calls"), arguments))
+        name = _str(c, "name", f"{where} tool_calls")
+        calls.append(ScriptedCall(name, arguments, _attempt(c, f"{where} tool_calls {name}")))
     return ScriptedTurn(_opt_str(t, "text", where), tuple(calls), _opt_str(t, "finish", where))
 
 
@@ -172,15 +201,26 @@ def _flow(t: dict[str, object], base: Path) -> FlowSpec:
     env = _table(t.get("env", {}), f"{where} env")
     if not all(isinstance(v, str) for v in env.values()):
         raise SpecError(f"{where}: env values must be strings")
+    work_folder = _bool(t, "work_folder", where, False)
+    template = _opt_str(t, "template", where)
+    home_template = _opt_str(t, "home_template", where)
+    if work_folder and "cwd" in t:
+        raise SpecError(f"{where}: cwd and work_folder = true both say where the flow runs")
     return FlowSpec(
         id=_str(t, "id", where),
-        command=tuple(_str_list(t, "command", where)),
+        command=tuple(
+            part.replace(CONFIG_DIR_TOKEN, str(base)) for part in _str_list(t, "command", where)
+        ),
         cwd=(base / _str(t, "cwd", where, ".")).resolve(),
         timeout_seconds=float(timeout),
         env=cast(dict[str, str], env),
         skip=_opt_str(t, "skip", where),
+        baseline=_bool(t, "baseline", where, False),
         roles=_roles(t.get("roles", {}), where),
         replies=_replies(t.get("replies", {}), where),
+        work_folder=work_folder,
+        template=None if template is None else (base / template).resolve(),
+        home_template=None if home_template is None else (base / home_template).resolve(),
     )
 
 
@@ -194,11 +234,17 @@ def load(path: Path) -> RunSpec:
     _keys(raw, _TOP, str(path))
     base = path.resolve().parent
     export = _opt_str(raw, "export", str(path))
+    telemetry = _opt_str(raw, "telemetry", str(path))
+    if telemetry not in (None, "none"):
+        raise SpecError(
+            f'{path}: telemetry must be "none" (leave it out when flows send telemetry)'
+        )
     spec = RunSpec(
         placements=tuple(_placement(p) for p in _tables(raw.get("placement", []), "placement")),
         flows=tuple(_flow(f, base) for f in _tables(raw.get("flow", []), "flow")),
         mock=_mock(_table(raw.get("mock", {}), "mock")),
         export=None if export is None else base / export,
+        declares_no_telemetry=telemetry == "none",
     )
     validate(spec)
     return spec

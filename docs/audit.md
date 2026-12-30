@@ -122,10 +122,12 @@ The audit searches **strings**:
 
 - in a JSON record: every string value and every object key, with its
   **location**, the path to it (`.key` into an object, `[i]` into an
-  array), as `weir canary judge` and the exposure scan write it;
+  array), as the exposure scan writes it: a key is never quoted, so one
+  that holds `.`, `[` or `]` reads like several steps (`weir canary judge`
+  quotes such a key, [docs/canary.md](canary.md), "Locations");
 - in OTLP: what `weir canary judge`'s structured walk reads
   ([docs/canary.md](canary.md), "The capture"), a `bytesValue` after base64
-  decoding included, with the same locations;
+  decoding included, with locations written the same way;
 - in a text file or an unparsed line: each line, with no location; a line
   that is itself a JSON object or array is walked as one, with locations
   as in a record.
@@ -135,8 +137,8 @@ The audit searches **strings**:
 ### Forms
 
 Each string is searched in every **form**, the inverse of the encoded forms
-the canary judge matches ([docs/canary.md](canary.md), "The encoded
-forms"). A form gives **decoded texts**, whose candidates (below) are
+the canary judge matches from `raw` through `hex` ([docs/canary.md](canary.md),
+"The encoded forms"); the audit does not search `rot13` or `reversed`. A form gives **decoded texts**, whose candidates (below) are
 fingerprinted, or **decoded candidates** directly:
 
 | form | what is fingerprinted |

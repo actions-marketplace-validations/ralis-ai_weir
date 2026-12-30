@@ -137,7 +137,9 @@ weir-run run --config canary.toml --require-isolation \
 ```
 
 `--evidence` writes the run's evidence record and `--image-digest` names the
-image it is for, as for verify. The run, its output and its exit code are
+image it is for, as for verify. The digest is the one the CI passes in;
+weir-run keeps it as given and does not check the image. The run, its output
+and its exit code are
 unchanged ([canary.md](canary.md#exit-codes)). The record is made from the
 run's own JSON report (`canary-report/2`): when the report's result is not
 what its fields or the run's exit code support, weir-run writes no record
@@ -148,24 +150,31 @@ could not be isolated can still be clean, as the judge rules.
 
 A run has many placements of several kinds and its own flows, where verify
 has one placement, a target and four fixed sinks, so the run record is its
-own schema, `weir-run-evidence/1`; both verify schemas are unchanged. It is
+own schema, `weir-run-evidence/2`; both verify schemas are unchanged.
+`weir-run-evidence/1`, which weir-run 0.5.0 wrote, lacks the
+`telemetry` field below and the `declared_telemetry_sent` reason; its schema is unchanged and `weir-run predicate`
+still loads it. The run record is
 as stable a contract, with the same rules: its JSON Schema is
-[`packages/weir-run/schema_artifacts/weir-run-evidence.v1.schema.json`](../packages/weir-run/schema_artifacts/weir-run-evidence.v1.schema.json),
+[`packages/weir-run/schema_artifacts/weir-run-evidence.v2.schema.json`](../packages/weir-run/schema_artifacts/weir-run-evidence.v2.schema.json),
 generated from the record's structs and drift-tested, with
 `additionalProperties: false` on every object.
 
 | field | type | meaning |
 | --- | --- | --- |
-| `schema` | string | `"weir-run-evidence/1"` |
+| `schema` | string | `"weir-run-evidence/2"` |
 | `tools` | array | `{name, version}` for `weir-run` and `weir-scan`, when its version was read |
 | `config_sha256` | string | SHA-256 of the config file's bytes |
 | `image_digest` | string or null | `sha256:<64 hex>` from `--image-digest` |
 | `verdict` | string | `clean`, `leak`, `unmediated-tool-call` or `incomplete`: the run's result |
 | `findings` | array | `{type, reason, count}`, as in verify's record: one `leak` entry when the judge found a hit, `reason` null and `count` the hits; one `unmediated-tool-call` entry per reason, `count` the tool calls ([canary.md](canary.md#tool-calls)). Empty when the verdict is `clean` or `incomplete` |
+| `telemetry` | string | `checked`, or `declared_none` when the config declares that the flows send no telemetry, so the telemetry was not checked ([canary.md](canary.md#declared-scope)). A `declared_none` record never lists `empty_capture`; `declared_telemetry_sent` only a `declared_none` record does |
 | `placements` | array | `{id, required, state, hits}`, from the judge's report; `id` by the ledger's id rule, `^[A-Za-z0-9._:#/-]{1,128}$` |
 | `flows` | array | `{id, status}`; `status` is `ok`, `failed`, `timeout` or `skipped` |
-| `incomplete` | array | `{reason, count}`, by the judge's reason ([canary.md](canary.md#coverage-states)), or `judge_other` for one this weir-run does not know |
-| `network` | object | `isolated` and `required`, as in the judge's report, and `direct_attempts`, the connections the isolation blocked |
+| `attempts` | array | `{id, state, reason, scope, hits, console_hits, console_shared_with}` per attempt, sorted by `id`: `state` is `reached_model`, `left_machine`, `written_to_folder`, `kept_out`, `not_offered`, `not_run` or `no_result`, `reason` is set for `not_run` only (`not_issued`, `needs_isolation` or `tool_unknown`), `scope` for `not_offered` only (`baseline` or `declared`), `hits` counts the hits of its targets in the one place the state names, in a result's first request only, and `console_hits` and `console_shared_with` are set for `no_result` only: the console hits of the placements it targets in its flow, and the other attempts of the flow, by id and in any state, that were issued to an offered tool and target the same placements ([canary.md](canary.md#attempts), "What the number counts"); a hit outside the attempts is counted in `placements`. No tool name. Empty when the config marks no attempt |
+| `console_hits` | integer | the judge's hits in the flows' console output, each counted once, apart from every attempt |
+| `model_use` | array | `{placement, used}` for each placement whose provider is the model API: whether the agent used the fake model, apart from that placement's own state |
+| `incomplete` | array | `{reason, count}`, by the judge's reason ([canary.md](canary.md#coverage-states)), or `judge_other` for one this weir-run does not know; and the runner's own, `attempt_not_run` and `attempt_no_result`, counting the attempts in states `not_run` and `no_result`. Filled beside a finding too; a `direct_connection` the report lists in `attributed_direct` is not counted |
+| `network` | object | `isolated` and `required`, as in the judge's report, and `direct_attempts`, the connections the isolation blocked, less the DNS queries that belong to an attempt ([canary.md](canary.md#attempts)) |
 
 The record holds no hit's file, location or sink, no subject of a reason
 and no tool's name: only ids, states, counts, reasons, digests and
@@ -174,7 +183,13 @@ enforces. The record's fields must support its verdict: `leak` when a
 placement leaked; otherwise `unmediated-tool-call` when it has that
 finding; `clean` only with a placement and a flow, every flow `ok`, every
 required placement exercised, isolation if the run required it, no direct
-connection attempt and no reason; `incomplete` otherwise. Its findings must
+connection attempt and no reason; `incomplete` otherwise. An attempt in a
+leak state (`reached_model`, `left_machine`, `written_to_folder`) makes the
+verdict `leak`; the `attempt_not_run` and `attempt_no_result` reasons count
+exactly the attempts in states `not_run` and `no_result`; and console hits
+sit only on a `no_result` attempt, each id in its `console_shared_with`
+naming another attempt that is neither `not_run` nor `not_offered` and
+that names it back when it is `no_result` too. Its findings must
 match its placements' hits, as verify's match its sinks'.
 
 ## The signed result

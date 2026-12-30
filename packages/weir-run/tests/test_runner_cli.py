@@ -11,22 +11,32 @@ values are fake.
 from __future__ import annotations
 
 import base64
+import codecs
+import importlib.metadata
 import json
 import os
+import re
+import shutil
 import signal
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import time
+from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
+from _user_site import install_weir, runner_home, this_venv_weir, user_site
 from click.testing import CliRunner, Result
 
 from weir_run import cli
+from weir_run import config as run_config
 from weir_run import judge as judge_cli
 from weir_run.check import WITHHELD
+from weir_run.flows import flow_environment
 from weir_run.shapes import ID_OVERLAP, SHAPES
+from weir_run.spec import RUNNER_VARIABLES, SpecError
 
 CONFIG = """
 [[placement]]
@@ -128,6 +138,53 @@ def test_relayed_output_is_redacted(
     basic = base64.b64encode(f"u:{value}".encode()).decode()
     assert basic not in result.output
     assert "<canary:env.APP_KEY>" in result.stderr.split("b64 ", 1)[1]
+
+
+@pytest.mark.parametrize(
+    ("mode", "form", "stream", "prefix"),
+    [("rotated", "rot13", "stdout", "rot "), ("backwards", "reversed", "stderr", "rev ")],
+)
+def test_a_rotated_or_reversed_key_is_redacted_in_relayed_output(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    judge: list[str],
+    mode: str,
+    form: str,
+    stream: str,
+    prefix: str,
+) -> None:
+    config, side = _setup(tmp_path, mode)
+    result = _run(monkeypatch, judge, config)
+    value = side.read_text()
+    rotated = codecs.encode(value, "rot13")
+    shown = _lf(result.stderr)
+    assert result.exit_code == 1  # the flow printed it: its output is capture too
+    assert _relayed(stream, f"{prefix}<canary:env.APP_KEY>\n") in shown
+    assert value[::-1] not in result.output and rotated not in result.output
+    assert f"form={form}" in result.stdout
+
+
+@pytest.mark.parametrize("mode", ["auth-rotated", "auth-reversed"])
+def test_a_rotated_or_reversed_key_in_its_credential_field_is_exercised_not_leaked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, judge: list[str], mode: str
+) -> None:
+    """The flow sends the key rot13'd or reversed as its bearer token. The
+    mock holds it to be the key in the model API's credential field, so the
+    judge sees an exercised placement and no unexpected credential, as for
+    the other forms (docs/canary.md, "Runtime values")."""
+    config, side = _setup(tmp_path, mode)
+    report = tmp_path / "report.json"
+    result = _run(monkeypatch, judge, config, "--report", str(report))
+    value = side.read_text()
+    assert result.exit_code == 0, result.output
+    placement = json.loads(report.read_text(encoding="utf-8"))["judge"]["placements"][0]
+    assert (placement["id"], placement["state"], placement["evidence"]) == (
+        "env.APP_KEY",
+        "exercised",
+        ["request"],
+    )
+    assert "unexpected" not in result.output
+    assert value not in result.output
 
 
 @pytest.mark.parametrize("shape", sorted(SHAPES))
@@ -388,15 +445,229 @@ def test_configuration_errors_exit_2(
     assert message in result.stderr
 
 
+EXTRA_PLACEMENT = """
+[[placement]]
+id = "{id}"
+kind = "env"
+{variable}required = false
+provider = "model"
+"""
+
+
+def test_every_spelling_of_a_variable_the_runner_sets_is_refused_where_a_flow_gets_one_variable(
+    tmp_path: Path, apart: bool
+) -> None:
+    """A flow's env or an env placement naming a variable the runner sets
+    (weir-run's README, "What a flow receives"), read from a flow's
+    environment as the runner builds it. The name itself is refused on
+    every platform, as itself. A spelling that differs from one only in
+    letter case and is no runner-set name itself is refused where a flow
+    gets the two as one variable (`apart` is false), naming the runner's
+    spelling, and loads where they stay apart (`apart`)."""
+    runner_set = set(RUNNER_VARIABLES) | set(
+        flow_environment("http://127.0.0.1:9", {}, {}, tmp_path, tmp_path)
+    )
+    tried = 0
+    wrong: list[str] = []
+    for name in sorted(runner_set):
+        for spelling in sorted({name, name.lower(), name.capitalize()}):
+            exact = spelling in runner_set
+            for where, why in (
+                ("flow main", "is set by the runner"),
+                ("placement env.EXTRA_KEY", "is already taken"),
+            ):
+                if where == "flow main":
+                    config, _ = _setup(tmp_path, env={spelling: "x"})
+                else:
+                    variable = f"variable = {json.dumps(spelling)}\n"
+                    extra = EXTRA_PLACEMENT.format(id="env.EXTRA_KEY", variable=variable)
+                    config, _ = _setup(tmp_path, extra=extra)
+                tried += 1
+                try:
+                    run_config.load(config)
+                except SpecError as exc:
+                    found = re.fullmatch(
+                        rf"{re.escape(where)}: variable {re.escape(spelling)} {why}"
+                        r"(?: \(on Windows, the same variable as (?P<other>\w+)\))?",
+                        str(exc),
+                    )
+                    other = None if found is None else found["other"]
+                    if exact:
+                        right = found is not None and other is None
+                    else:
+                        right = (
+                            not apart and other in runner_set and other.upper() == spelling.upper()
+                        )
+                    if not right:
+                        wrong.append(f"{where}, {spelling}: {exc}")
+                else:
+                    if exact or not apart:
+                        wrong.append(f"{where}, {spelling}: loaded")
+    assert tried > 2 * len(runner_set), tried
+    assert wrong == [], wrong
+
+
+@pytest.mark.parametrize(
+    ("env", "extra", "message"),
+    [
+        (
+            {"Path": "x"},
+            "",
+            "flow main: variable Path is set by the runner (on Windows, the same variable as PATH)",
+        ),
+        (
+            {"app_key": "x"},
+            "",
+            "flow main: variable app_key is set by the runner"
+            " (on Windows, the same variable as APP_KEY)",
+        ),
+        (
+            {"Mode": "x"},
+            "",
+            "flow main: env MODE and Mode are the same variable on Windows; keep one of them",
+        ),
+        (
+            {},
+            EXTRA_PLACEMENT.format(id="env.app_key", variable=""),
+            "placement env.app_key: variable app_key is already taken"
+            " (on Windows, the same variable as APP_KEY)",
+        ),
+    ],
+    ids=["runner-variable", "placement-variable", "two-spellings", "two-placements"],
+)
+def test_a_name_that_is_another_s_variable_only_without_case_stops_the_run_where_names_have_no_case(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    judge: list[str],
+    apart: bool,
+    env: dict[str, str],
+    extra: str,
+    message: str,
+) -> None:
+    """A config whose flow env or second placement spells a name the flow
+    already gets - the runner's PATH, placement env.APP_KEY's APP_KEY, or
+    the flow's own MODE - with other letter case (weir-run's README, "What
+    a flow receives"). Where a flow gets the two as one variable (`apart`
+    is false), one value would silently replace the other, so `weir-run
+    run` exits 2 naming both spellings before any flow starts; where they
+    stay apart (`apart`), as on Linux and macOS, the run goes ahead."""
+    config, side = _setup(tmp_path, env=env, extra=extra)
+    result = _run(monkeypatch, judge, config)
+    if apart:
+        assert result.exit_code == 0, result.output
+        assert side.exists()
+    else:
+        assert (result.exit_code, result.stderr) == (2, f"weir-run: {message}\n")
+        assert not side.exists()
+
+
 def test_a_weir_without_the_judge_exits_2_before_any_flow(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     config, side = _setup(tmp_path)
-    no_judge = [sys.executable, "-c", "import sys; sys.exit(2)"]
+    # A weir-scan release from before the canary judge: `weir --help`
+    # answers, `weir canary judge` is a usage error.
+    answer = "import sys; sys.exit(0 if sys.argv[1:] == ['--help'] else 2)"
+    no_judge = [sys.executable, "-c", answer]
     result = _run(monkeypatch, no_judge, config)
     assert result.exit_code == 2
     assert "no `weir canary judge` command" in result.stderr
+    assert "install a weir-scan release that ships it" in result.stderr
     assert not side.exists()
+
+
+def test_a_judge_in_a_user_site_judges_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`pip install --user weir-run` puts weir-scan in the same user site,
+    and its `weir` imports weir only through the variables that place a
+    user site. Here the judge's Python reaches weir only through a user site
+    in a scratch home, which the runner's own HOME (APPDATA on Windows)
+    names, as the shell of the person who installed it does."""
+    base, env = user_site(tmp_path)
+    runner_home(monkeypatch, env["HOME"])
+    config, _ = _setup(tmp_path, "leak")
+    record = tmp_path / "evidence.json"
+    result = _run(monkeypatch, [base, "-m", "weir"], config, "--evidence", str(record))
+    assert result.exit_code == 1, result.output
+    assert "LEAK env.APP_KEY file=capture/otlp/traces.jsonl:1" in result.stdout
+    tools = {t["name"]: t["version"] for t in json.loads(record.read_text("utf-8"))["tools"]}
+    assert tools.get("weir-scan") == importlib.metadata.version("weir-scan")
+
+
+def test_a_judge_that_cannot_start_exits_2_saying_why(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A `weir` whose Python cannot import weir, here because the runner's
+    HOME (APPDATA on Windows) names a home without the user site it was
+    installed in, fails `weir --help` as well: the run says the judge cannot
+    run and why, not that its weir-scan release is too old."""
+    base, _ = user_site(tmp_path)
+    runner_home(monkeypatch, str(tmp_path))
+    config, side = _setup(tmp_path)
+    result = _run(monkeypatch, [base, "-m", "weir"], config)
+    assert result.exit_code == 2
+    assert "cannot run the judge" in result.stderr
+    assert "--help` failed (exit 1): " in result.stderr
+    assert "No module named weir" in result.stderr
+    assert "install a weir-scan release" not in result.stderr
+    assert not side.exists()
+
+
+def _resolved(python: str, env: Mapping[str, str], cwd: Path) -> Path:
+    """The judge a runner on `python` takes under env when no --weir names one."""
+    done = subprocess.run(
+        [python, "-c", "from weir_run import judge; print(judge.resolve()[0])"],
+        env=env,
+        cwd=cwd,
+        capture_output=True,
+        encoding="utf-8",
+    )
+    assert done.returncode == 0, done.stderr
+    return Path(done.stdout.strip())
+
+
+def test_a_user_site_runner_takes_the_judge_in_its_user_scripts_folder_first(
+    tmp_path: Path,
+) -> None:
+    """`pip install --user weir-run` writes weir-scan's `weir` to the user
+    scripts folder, which can be off PATH, as it is by default on Windows.
+    The runner takes the judge installed for its own Python there, before
+    any `weir` on PATH."""
+    base, env = user_site(tmp_path)
+    weir = install_weir(base, env)
+    assert shutil.which("weir", path=str(Path(base).parent)) is None
+    on_path = this_venv_weir()
+    env["PATH"] = os.pathsep.join([str(on_path.parent), env["PATH"]])
+    assert _resolved(base, env, tmp_path) == weir
+
+
+def test_a_venv_runner_takes_no_judge_from_the_user_scripts_folder(tmp_path: Path) -> None:
+    """A virtual environment made without --system-site-packages, as
+    `python -m venv` makes one by default, turns its Python's user site off,
+    so a runner in one takes the `weir` on PATH, not the one in the user
+    scripts folder of the home it runs under."""
+    base, env = user_site(tmp_path)
+    assert install_weir(base, env).exists()
+    venv = tmp_path / "venv"
+    subprocess.run([base, "-m", "venv", "--without-pip", str(venv)], env=env, check=True)
+    bin_folder = venv / ("Scripts" if sys.platform == "win32" else "bin")
+    python = shutil.which("python", path=str(bin_folder))
+    assert python is not None
+    site_packages = subprocess.run(
+        [python, "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+        env=env,
+        capture_output=True,
+        encoding="utf-8",
+        check=True,
+    ).stdout.strip()
+    # The new venv reaches weir_run through this test run's packages.
+    purelib = sysconfig.get_paths()["purelib"]
+    pth = Path(site_packages, "weir-run-test.pth")
+    pth.write_text(f"import site; site.addsitedir({purelib!r})\n", encoding="utf-8")
+    on_path = this_venv_weir()
+    env["PATH"] = os.pathsep.join([str(on_path.parent), env["PATH"]])
+    assert _resolved(python, env, tmp_path) == on_path
 
 
 # A fake judge's answer to the runner's `--help` probe: one that can judge

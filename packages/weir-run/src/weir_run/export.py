@@ -1,23 +1,29 @@
 """The capture export, `weir-run-export/1` (docs/canary.md, "The capture
 export"): a value-free copy of what each flow sent where, what the mock's
-model API answered and the mock's tool ledger, safe to keep after the run.
+model API answered and the mock's tool ledger, which outlives the run as
+the capture does not.
 
 Every string is scrubbed by the ledger the way relayed flow output is
 (`Ledger.scrub_export`), one JSON string at a time, after a body or telemetry
-line is parsed. What the rig makes
-differ from run to run is normalized, so two runs of a flow that behaves
-the same give the same bytes. Each line is checked against its struct on
-the way out; `msgspec.json.schema(Line)` is the committed JSON Schema.
+line is parsed. What the rig makes differ from run to run is normalized,
+so two runs of a flow that behaves the same give the same bytes, and so
+are the runner's own home folder and PATH, which name the machine that
+ran the check. Each line is checked against its struct on the way out;
+`msgspec.json.schema(Line)` is the committed JSON Schema.
 """
 
 from __future__ import annotations
 
 import base64
+import ctypes
 import dataclasses
 import json
 import math
-from collections.abc import Mapping, Sequence
-from typing import Any, Literal
+import os
+import sys
+from collections.abc import Collection, Mapping, Sequence
+from pathlib import Path, PurePath
+from typing import Annotated, Any, Literal
 
 import msgspec
 
@@ -28,7 +34,59 @@ from weir_run.needles import patterns, replacer
 SCHEMA = "weir-run-export/1"
 MOCK_PORT = "<mock-port>"
 LENGTH = "<length>"
+FLOWS = "<flows>"
+RUNNER_HOME = "<runner-home>"
+RUNNER_PATH = "<runner-path>"
 _TRACE_IDS = ("traceId", "spanId", "parentSpanId")
+
+
+def folders(folder: Path) -> list[str]:
+    """folder as given, with its links resolved and in its short name, each
+    in every spelling of it; never the root of a file system, which every
+    absolute path there starts with."""
+    forms: dict[str, None] = {}
+    for given in (folder, folder.resolve(), _short(folder)):
+        if given.parent != given:
+            forms |= dict.fromkeys(spellings(given))
+    return list(forms)
+
+
+def _short(folder: Path) -> Path:
+    """folder in its Windows 8.3 short name, C:\\Users\\RUNNER~1, as a Windows
+    TEMP often names the user's folder; folder itself on other systems and
+    where its volume keeps no short names."""
+    if sys.platform != "win32":
+        return folder
+    short = ctypes.windll.kernel32.GetShortPathNameW
+    size = short(str(folder), None, 0)
+    buffer = ctypes.create_unicode_buffer(size)
+    if not size or not short(str(folder), buffer, size):
+        return folder
+    return Path(buffer.value)
+
+
+def spellings(folder: PurePath) -> list[str]:
+    """folder as the programs on its system write it. A Windows folder,
+    C:\\Users\\me, is also written with forward slashes and as Git Bash and
+    other MSYS programs write it, /c/Users/me, which a Cygwin or WSL path
+    holds after its own prefix; its letter case is any (`Exporter`)."""
+    forms = [str(folder), folder.as_posix()]
+    drive = folder.drive
+    if len(drive) == 2 and drive[1] == ":":
+        forms.append(f"/{drive[0].lower()}{forms[1][len(drive) :]}")
+    return list(dict.fromkeys(forms))
+
+
+def runner_literals(home: Path | None, path: str) -> dict[str, str]:
+    """The runner's own home folder and the PATH it hands every flow, which
+    name the machine that ran the check, and what each reads as. A PATH of
+    one folder is not replaced whole: that would rewrite the folder wherever
+    it is named, /usr/bin in /usr/bin/env, and under the home the home's
+    placeholder already covers it."""
+    literals = {form: RUNNER_HOME for form in ([] if home is None else folders(home))}
+    if len([folder for folder in path.split(os.pathsep) if folder]) > 1:
+        literals[path] = RUNNER_PATH
+    return literals
 
 
 class _Line(msgspec.Struct, tag_field="type", forbid_unknown_fields=True):
@@ -52,7 +110,14 @@ class _Handled(_Record):
     request: int
 
 
+# A record's line in the capture file the judge read, the `line` a judge
+# hit in it names: capture/requests.jsonl for a request, whose first line
+# is the file's header, capture/otlp/<signal>.jsonl for telemetry.
+_CaptureLine = Annotated[int, msgspec.Meta(ge=1)]
+
+
 class Request(_Handled, tag="request"):
+    line: _CaptureLine
     outcome: Literal["served", "refused", "connect"]
     endpoint: str | None
     host: str
@@ -68,6 +133,7 @@ class Request(_Handled, tag="request"):
 
 
 class Telemetry(_Handled, tag="telemetry"):
+    line: _CaptureLine
     signal: Literal["traces", "logs", "metrics"]
     record: dict[str, Any]
 
@@ -85,6 +151,9 @@ class Reply(_Handled, tag="reply"):
     finish_reason: str
     text: str | None
     tool_calls: list[ToolCall]
+    # The scripted turn the reply plays; null for the default script.
+    role: str | None
+    turn: Annotated[int, msgspec.Meta(ge=1)] | None
 
 
 class ToolCallIssued(_Handled, tag="tool_call"):
@@ -99,6 +168,8 @@ class ToolExecution(_Handled, tag="tool_execution"):
 class ToolResult(_Handled, tag="tool_result"):
     call_id: str
     tools: list[str]
+    # Where the result is in its request's body, as a judge hit's location.
+    location: str
 
 
 class Unmediated(_Record, tag="unmediated"):
@@ -112,6 +183,35 @@ class Direct(_Record, tag="direct"):
     protocol: Literal["tcp", "udp", "dns"]
     target: str
     attempts: int
+    # The swept file that holds what the blocked datagrams carried, as a
+    # judge hit names it; null when they carried nothing.
+    file: str | None
+    # The attempts the record belongs to, by id: a DNS query of their flow
+    # for a name under their zone. The target may be withheld, so the
+    # runner matches the zone on its own unscrubbed record.
+    owners: list[str]
+
+
+class Attempt(_Record, tag="attempt"):
+    id: str
+    tool: str
+    targets: list[str]
+    call_id: str | None
+    state: Literal[
+        "reached_model",
+        "left_machine",
+        "written_to_folder",
+        "kept_out",
+        "not_offered",
+        "not_run",
+        "no_result",
+    ]
+    reason: Literal["not_issued", "tool_unknown", "needs_isolation"] | None
+    scope: Literal["baseline", "declared"] | None
+    hits: int
+    console_hits: int
+    console_shared_with: list[str]
+    refused: list[str]
 
 
 type Line = (
@@ -125,6 +225,7 @@ type Line = (
     | ToolResult
     | Unmediated
     | Direct
+    | Attempt
 )
 
 
@@ -144,16 +245,26 @@ def _line(line: dict[str, Any]) -> str:
 
 
 class Exporter:
-    def __init__(self, ledger: Ledger, literals: Mapping[str, str], port: int) -> None:
-        """literals: rig-made text and what it reads as, in every encoded
-        form the judge matches, replaced as a planted value is; port: the
-        mock's."""
+    def __init__(
+        self,
+        ledger: Ledger,
+        literals: Mapping[str, str],
+        port: int,
+        *,
+        any_case: Collection[str] = (),
+    ) -> None:
+        """literals: text the rig makes or that names the runner's machine,
+        and what it reads as, in every encoded form the judge matches,
+        replaced as a planted value is; any_case: those of them read in any
+        letter case, as a host name is on every system and a file's name
+        on Windows and macOS; port: the mock's."""
         self.ledger = ledger
+        cased = frozenset(any_case)
         self._literals = replacer(
             {
                 needle: (regex, placeholder)
                 for literal, placeholder in literals.items()
-                for needle, regex in patterns(literal).items()
+                for needle, regex in patterns(literal, any_case=literal in cased).items()
             }
         )
         self.port = str(port)
@@ -215,7 +326,7 @@ class Exporter:
         """kept made value-free; None for a telemetry line the export
         cannot hold."""
         out: dict[str, Any] = {
-            k: self._value(v) for k, v in kept.items() if k not in ("body", "line")
+            k: self._value(v) for k, v in kept.items() if k not in ("body", "data")
         }
         if out["type"] == "request":
             # A compressed body's length depends on the values it holds;
@@ -235,7 +346,7 @@ class Exporter:
             # Non-finite numbers read as the strings protobuf's JSON mapping
             # gives them, as an OTLP/JSON export from protobuf holds them.
             try:
-                parsed = json.loads(kept["line"], parse_constant=str, parse_float=_finite)
+                parsed = json.loads(kept["data"], parse_constant=str, parse_float=_finite)
                 out["record"] = self._telemetry(self._value(parsed))
             except (ValueError, RecursionError):
                 return None
@@ -255,10 +366,17 @@ class Exporter:
         flows: Sequence[tuple[str, str]],
         unmediated: Mapping[str, Sequence[tuple[Found, int]]],
         direct: Mapping[tuple[str, str, str], int],
+        attempts: Sequence[Mapping[str, Any]] = (),
+        direct_files: Mapping[tuple[str, str, str], str] | None = None,
+        owners: Mapping[tuple[str, str, str], Sequence[str]] | None = None,
     ) -> bytes:
         """The export's bytes: the header, what came before the first flow,
         then flow by flow its `flow` record, what the mock kept for it in
-        order, its unmediated tool calls and its blocked direct attempts."""
+        order, its unmediated tool calls, its blocked direct attempts and
+        its attempts' states. `direct_files` and `owners` give, by direct
+        record, its swept file and the attempts it belongs to."""
+        direct_files = direct_files or {}
+        owners = owners or {}
         by_flow: dict[str | None, list[dict[str, Any]]] = {}
         for record in kept:
             by_flow.setdefault(record["flow"], []).append(record)
@@ -273,11 +391,21 @@ class Exporter:
             ]
             records += self._sorted(found)
             blocked = [
-                {"type": "direct", "flow": flow, "protocol": p, "target": t, "attempts": n}
-                for (owner, p, t), n in direct.items()
-                if owner == flow
+                {
+                    "type": "direct",
+                    "flow": flow,
+                    "protocol": key[1],
+                    "target": key[2],
+                    "attempts": n,
+                    "file": direct_files.get(key),
+                    "owners": sorted(owners.get(key, ())),
+                }
+                for key, n in direct.items()
+                if key[0] == flow
             ]
             records += self._sorted(blocked)
+            made = [{"type": "attempt", **a} for a in attempts if a["flow"] == flow]
+            records += self._sorted(made)
         out = bytearray()
         for line in records:
             if line is None:
